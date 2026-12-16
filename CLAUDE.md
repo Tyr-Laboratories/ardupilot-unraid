@@ -31,7 +31,7 @@ The `test.<Vehicle>.<TestName>` format is most reliable. When using `ap-build te
 ap-build test submit QuadPlane \
     test.QuadPlane.GPSDeniedQLoiterExtPos \
     test.QuadPlane.GPSDeniedVTOLTransitionExtPos \
-    --remote jack7169 --ref feature/my-branch
+    --remote tyr-laboratories --ref feature/my-branch
 ```
 
 ### Vehicle Parameter
@@ -53,19 +53,17 @@ Do NOT mix vehicles in a single batch — a batch with `vehicle: "Plane"` will o
 The `--remote` and `--ref` flags tell the server which git remote and branch/tag to fetch and build from **in the server's git repo**:
 
 - `--remote origin` = upstream ArduPilot (`https://github.com/ardupilot/ardupilot.git`)
-- `--remote jack7169` = Jack's fork (`https://github.com/jack7169/ardupilot-jack.git`)
+- `--remote tyr-laboratories` = the Tyr Laboratories fork (`git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git`; private, fetched with the server's deploy key)
 - `--ref master` = the master branch on the specified remote
 - `--ref feature/vtol-yaw-alignment` = a feature branch (must exist on the specified remote)
 
-If a branch only exists on `jack7169`, you MUST use `--remote jack7169`. Using `--remote origin` will fail with "couldn't find remote ref".
+If a branch only exists on `tyr-laboratories`, you MUST use `--remote tyr-laboratories`. Using `--remote origin` will fail with "couldn't find remote ref".
 
-For current TL-Starnav firmware, use
-[`Tyr-Laboratories/ardupilot-starnav-extpos`](https://github.com/Tyr-Laboratories/ardupilot-starnav-extpos).
+For the Tyr Laboratories firmware, use the `tyr-laboratories` remote
+([`Tyr-Laboratories/ardupilot-starnav-extpos`](https://github.com/Tyr-Laboratories/ardupilot-starnav-extpos)).
 Before submission, read the server's remote URL, selected ref and exact commit
 and reconcile them with the authorized handoff. Use `--commit` to pin that commit.
-The `jack7169` examples describe the existing personal-fork remote and retained
-submodule; they do not select the current TL-Starnav source. The
-[program owner linked in the README](README.md#source-repositories) retains the
+The [program owner linked in the README](README.md#source-repositories) retains the
 fleet pin, parameter-pack and qualification/flash boundary.
 
 ## Git Remote Management (Server)
@@ -76,11 +74,11 @@ The server starts with only `origin` (upstream ArduPilot). To test branches from
 # Check current server remotes
 ap-build git remotes
 
-# Add Jack's fork
-ap-build git add-remote jack7169 https://github.com/jack7169/ardupilot-jack.git
+# Add the Tyr Laboratories fork (private; SSH via the server's deploy key)
+ap-build git add-remote tyr-laboratories git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git
 
 # Verify branches are available
-ap-build git branches --remote jack7169
+ap-build git branches --remote tyr-laboratories
 ```
 
 ### After Server Restore / Rebuild
@@ -93,8 +91,8 @@ When Docker volumes are wiped (server restore, rebuild, etc.), the server starts
 
 Standard post-restore checklist:
 1. Wait for container startup: `curl http://100.99.196.120:8000/autotest/api/status` until `repo_exists: true`
-2. Read server remotes with `ap-build git remotes`. For a TL-Starnav handoff, restore its remote if absent: `ap-build git add-remote starnav https://github.com/Tyr-Laboratories/ardupilot-starnav-extpos.git`. The name `starnav` is an example; use the verified server remote name.
-3. Confirm that remote's URL, selected ref and exact commit against the authorized handoff before submitting. Retain `jack7169` when needed for its existing personal-fork builds.
+2. Read server remotes with `ap-build git remotes`. Restore the fork remote if absent: `ap-build git add-remote tyr-laboratories git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git`.
+3. Confirm that remote's URL, selected ref and exact commit against the authorized handoff before submitting.
 4. Submit the smoke test with explicit source selection: `ap-build test submit Plane test.Plane.ThrottleFailsafe --remote <verified-server-remote> --ref <authorized-ref> --commit <authorized-full-sha>`.
 
 ## Server Access
@@ -126,7 +124,7 @@ curl -X POST http://100.99.196.120:8000/autotest/api/tests/batch \
   -d '{
     "vehicle": "QuadPlane",
     "tests": ["test.QuadPlane.ThrottleFailsafe", "test.QuadPlane.AHRSTrim"],
-    "remote": "jack7169",
+    "remote": "tyr-laboratories",
     "ref": "feature/my-branch"
   }'
 

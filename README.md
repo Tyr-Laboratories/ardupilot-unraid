@@ -88,13 +88,12 @@ All pages include a live system metrics ticker in the navbar showing CPU%, memor
 | Repository | Description |
 |------------|-------------|
 | [Tyr-Laboratories/ardupilot-unraid](https://github.com/Tyr-Laboratories/ardupilot-unraid) | This repo — server infrastructure and deployment |
-| [jack7169/ardupilot-jack](https://github.com/jack7169/ardupilot-jack) | Personal ArduPilot fork retained by the existing `ardupilot-jack` submodule |
 | [Tyr-Laboratories/ardupilot-starnav-extpos](https://github.com/Tyr-Laboratories/ardupilot-starnav-extpos) | Current TL-Starnav firmware program repository; reconcile the selected server remote, ref and exact commit for its build/test handoff |
 | [Tyr-Laboratories/CustomBuild](https://github.com/Tyr-Laboratories/CustomBuild) | Custom firmware builder framework consumed by this repository's `custombuild` submodule |
 | [ArduPilot/CustomBuild](https://github.com/ArduPilot/CustomBuild) | Upstream custom firmware builder framework |
 | [ArduPilot/ardupilot](https://github.com/ArduPilot/ardupilot) | Upstream ArduPilot firmware |
 
-Both `ardupilot-jack` and `custombuild` are included as git submodules.
+`custombuild` is included as a git submodule.
 
 For TL-Starnav firmware work, the
 [ArduPilot program owner](https://github.com/Tyr-Laboratories/Tyr-Laboratories-Starnav/blob/dev/docs-tina/content/private/ardupilot-starnav-extpos.mdx)
@@ -210,27 +209,27 @@ Do **not** mix vehicles in a single batch — a batch with vehicle `Plane` only 
 The `--remote` and `--ref` flags reference the **server's** git remotes, not your local repo:
 
 - `--remote origin` = upstream ArduPilot (`https://github.com/ardupilot/ardupilot.git`)
-- `--remote jack7169` = fork (`https://github.com/jack7169/ardupilot-jack.git`)
+- `--remote tyr-laboratories` = the Tyr Laboratories fork (`git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git`; private, deploy key)
 
 If a branch only exists on a fork, you **must** specify `--remote <fork-name>`. Using `--remote origin` (the default) for a fork branch will fail with "couldn't find remote ref".
 
 ```bash
 # Submit a single test
 ap-build test submit Plane test.QuadPlane.GPSDeniedQLoiterExtPos \
-    --remote jack7169 --ref feature/extpos-kalman-fusion
+    --remote tyr-laboratories --ref feature/extpos-kalman-fusion
 
 # Submit multiple tests (all run in parallel, auto-generates batch ID)
 ap-build test submit Plane \
     test.QuadPlane.GPSDeniedQLoiterExtPos \
     test.QuadPlane.GPSDeniedVTOLTransitionExtPos \
     test.Plane.ExtPosGPSToExtPosTransition \
-    --remote jack7169 --ref feature/extpos-kalman-fusion
+    --remote tyr-laboratories --ref feature/extpos-kalman-fusion
 
 # Pin an exact commit SHA (requires --ref for fetching, uses --commit for checkout)
 ap-build test submit Plane \
     test.QuadPlane.GPSDeniedQLoiterExtPos \
     test.QuadPlane.GPSDeniedVTOLTransitionExtPos \
-    --remote jack7169 --ref feature/extpos-kalman-fusion \
+    --remote tyr-laboratories --ref feature/extpos-kalman-fusion \
     --commit 423c00fc139f70eb3c7e52808f4dd3e56a1d016a
 
 # Dynamic test list from grep (space-separated variables are auto-split)
@@ -239,7 +238,7 @@ PLANE_TESTS=$(grep -rh "def ExtPos" Tools/autotest/arduplane.py | \
 QP_TESTS=$(grep -rh "def QPExtPos" Tools/autotest/quadplane.py | \
     sed 's/.*def //' | sed 's/(self.*//' | sed 's/^/test.QuadPlane./' | tr '\n' ' ')
 ap-build test submit Plane $PLANE_TESTS $QP_TESTS \
-    --remote jack7169 --ref my-branch --commit $(git rev-parse HEAD)
+    --remote tyr-laboratories --ref my-branch --commit $(git rev-parse HEAD)
 
 # Extra waf flags
 ap-build test submit Plane test.Plane.MainFlight \
@@ -263,7 +262,7 @@ ap-build test submit Plane \
     test.QuadPlane.GPSDeniedQLoiterExtPos \
     test.QuadPlane.GPSDeniedVTOLTransitionExtPos \
     test.QuadPlane.GPSDeniedExtPosDropout \
-    --remote jack7169 --ref feature/extpos-kalman-fusion \
+    --remote tyr-laboratories --ref feature/extpos-kalman-fusion \
     --commit 423c00fc139f
 # Output:
 #   Batch: batch-20260316-041500-a3f2
@@ -286,23 +285,23 @@ These commands manage the git repo **inside the server's Docker container**, not
 
 ```bash
 ap-build git remotes                            # List configured remotes
-ap-build git branches --remote jack7169         # List remote branches
-ap-build git tags --remote jack7169             # List tags
+ap-build git branches --remote tyr-laboratories         # List remote branches
+ap-build git tags --remote tyr-laboratories             # List tags
 ap-build git add-remote myremote https://github.com/user/ardupilot.git
-ap-build git update --remote jack7169 --ref feature/extpos-kalman-fusion
+ap-build git update --remote tyr-laboratories --ref feature/extpos-kalman-fusion
 ```
 
 The server starts with only `origin` (upstream ArduPilot). To test branches from forks, add the fork as a remote first:
 
 ```bash
-ap-build git add-remote jack7169 https://github.com/jack7169/ardupilot-jack.git
+ap-build git add-remote tyr-laboratories git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git
 ```
 
 ### Example Workflow
 
 ```bash
 # 1. Find the version for your branch
-ap-build list versions plane | grep jack7169
+ap-build list versions plane | grep tyr-laboratories
 
 # 2. Submit a custom firmware build
 ap-build submit plane <version_id> CubeOrangePlus --all-features
@@ -319,7 +318,7 @@ ap-build test submit Plane \
     test.QuadPlane.GPSDeniedVTOLTransitionExtPos \
     test.QuadPlane.GPSDeniedExtPosDropout \
     test.Plane.ExtPosGPSToExtPosTransition \
-    --remote jack7169 --ref feature/extpos-kalman-fusion \
+    --remote tyr-laboratories --ref feature/extpos-kalman-fusion \
     --commit 423c00fc139f
 
 # 6. Check batch results
@@ -547,7 +546,7 @@ When Docker volumes are lost (server restore, volume wipe, etc.), the container 
 2. **ArduPilot repos** auto-clone on startup (~10-15 min with submodules) — wait for `repo_exists: true` in `/autotest/api/status`
 3. **Git remotes** reset to only `origin` (upstream ArduPilot) — re-add fork remotes:
    ```bash
-   ap-build git add-remote jack7169 https://github.com/jack7169/ardupilot-jack.git
+   ap-build git add-remote tyr-laboratories git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git
    ```
 4. **Build caches** are empty — first build per vehicle takes ~30s
 5. **Buildlogs** on bind mount (`/mnt/user/appdata/ardupilot/buildlogs`) survive if the array was backed up
@@ -566,7 +565,7 @@ curl http://<server-ip>:8000/autotest/api/status
 # Wait until repo_exists: true
 
 # 2. Re-add fork remote
-ap-build git add-remote jack7169 https://github.com/jack7169/ardupilot-jack.git
+ap-build git add-remote tyr-laboratories git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git
 
 # 3. Run a smoke test
 ap-build test submit Plane test.Plane.ThrottleFailsafe

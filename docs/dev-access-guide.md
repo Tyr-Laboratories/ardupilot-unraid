@@ -80,14 +80,14 @@ ap-build test submit Plane test.Plane.ThrottleFailsafe
 
 # Run against a fork branch
 ap-build test submit Plane test.Plane.ThrottleFailsafe \
-    --remote jack7169 --ref feature/my-branch
+    --remote tyr-laboratories --ref feature/my-branch
 
 # Run multiple tests in parallel (auto-generates a batch)
 ap-build test submit QuadPlane \
     test.QuadPlane.GPSDeniedQLoiterExtPos \
     test.QuadPlane.GPSDeniedVTOLTransitionExtPos \
     test.QuadPlane.AHRSTrim \
-    --remote jack7169 --ref feature/my-branch
+    --remote tyr-laboratories --ref feature/my-branch
 
 # Watch live progress
 ap-build batch watch <batch_id>
