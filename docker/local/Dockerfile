@@ -12,7 +12,7 @@
 # need the x86-only ARM cross toolchain), the admin UI and Caddy (the autotest
 # API serves its own /autotest/api/* paths), Tailscale and Cloudflare (would
 # expose the service beyond this machine).
-FROM ubuntu:22.04
+FROM ubuntu:22.04@sha256:477286735e8d748f06cd3ed2891148bf5cdd1cd1651f1ec6931b79b5d308c056
 
 ENV LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
@@ -37,6 +37,17 @@ RUN python3 -m pip install --no-cache-dir \
         pymavlink==2.4.49 MAVProxy==1.8.74 pexpect==4.9.0 ptyprocess \
         empy==3.3.4 future lxml pyserial numpy pyparsing psutil \
         geocoder dronecan wsproto tabulate pyyaml
+
+# Dev tools for the determinism dev loop (docker/local/determinism/devbox.sh),
+# pinned: astyle, then pytest and flake8 (the fork's pre-commit rev) with
+# their dependencies.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        astyle=3.1-2build1 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN python3 -m pip install --no-cache-dir \
+        pytest==8.3.5 flake8==7.3.0 mock==5.2.0 iniconfig==2.3.1 mccabe==0.7.0 \
+        packaging==26.4 pluggy==1.7.0 pycodestyle==2.14.0 pyflakes==3.4.0 tomli==2.5.0
 
 # SITL derives the board ID from /etc/machine-id; give the replica a fixed one.
 RUN echo 0a9b1c2d3e4f50617283940a1b2c3d4e > /etc/machine-id
