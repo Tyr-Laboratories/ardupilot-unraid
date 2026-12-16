@@ -63,8 +63,8 @@ For the Tyr Laboratories firmware, use the `tyr-laboratories` remote
 ([`Tyr-Laboratories/ardupilot-starnav-extpos`](https://github.com/Tyr-Laboratories/ardupilot-starnav-extpos)).
 Before submission, read the server's remote URL, selected ref and exact commit
 and reconcile them with the authorized handoff. Use `--commit` to pin that commit.
-The [program owner linked in the README](README.md#source-repositories) retains the
-fleet pin, parameter-pack and qualification/flash boundary.
+The founder retains the fleet pin, parameter-pack and qualification/flash
+boundary.
 
 ## Git Remote Management (Server)
 
