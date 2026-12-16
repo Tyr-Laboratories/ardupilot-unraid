@@ -1,0 +1,156 @@
+# Determinism dev loop
+
+Host-side tools for the determinism fix (FC-PM plan of 2026-12-16). They build
+and test the fork's worktree inside the replica image, and drive the local
+replica service `ap-build-local` (see `../README.md`), the only test service.
+Verdict-bearing SITL runs go through `replica.py`; every compile, gtest, pytest
+and flake8 run goes through `devbox.sh`.
+
+| Variable | Default |
+|---|---|
+| `DETFIX_WORKTREE` | `/Users/jforbes/Documents/Development.nosync/ardupilot-starnav-extpos/.claude/worktrees/determinism-fix` |
+| `DETFIX_RUNS` | `/Users/jforbes/Documents/Development.nosync/detfix-proof` |
+| `DETFIX_DESK` | `/Users/jforbes/Desktop/determinism-fix` |
+
+Long commands (image builds, full builds, `gtests.sh`, `replica.py check` and
+`run --wait`) can outlast a 600 s foreground shell: run them in the background,
+wait for them to exit, and never start a second copy meanwhile.
+
+## submodules.sh
+
+```sh
+submodules.sh <checkout> [<store .git dir>]
+```
+
+Initialises the checkout's submodules, nested ones included, offline (RT-150).
+The store defaults to the checkout's common git dir, which for a worktree is
+the main checkout's `.git`. Each module store under `<store>/modules` is
+offered for the URL it was cloned from and for its submodule's URLs in
+`.gitmodules` and git config. Every other `https://`, `http://`, `ssh://`,
+`git://` or `git@` URL goes to a dead path, so a submodule with no local store
+fails instead of being fetched; a `.gitmodules` or config URL with no store
+exits 1. It ends with `git submodule status --recursive`.
+
+## devbox.sh
+
+```sh
+devbox.sh [--network] <cmd...>
+```
+
+Runs the command with `bash -lc`, as user `ardupilot` (uid 999), in a throwaway
+container from `ap-build-local:latest`, with the worktree read-write at `/src`
+(the working directory), its common git dir read-only at its host path, the
+named volume `detfix-build` at `/src/build`, and no network unless `--network`
+is given. `PYTHONDONTWRITEBYTECODE=1` and `PYTEST_ADDOPTS="-p no:cacheprovider"`
+keep bytecode and pytest caches out of the worktree. The exit status is the
+command's.
+
+```sh
+$DET/devbox.sh ./waf configure --board sitl --no-submodule-update
+$DET/devbox.sh ./waf plane
+$DET/devbox.sh ./waf tests
+$DET/devbox.sh build/sitl/tests/<test_binary>
+$DET/devbox.sh python3 -m pytest -q Tools/autotest/unittest/<file>.py
+```
+
+- **Quoting (H8).** devbox joins its arguments with spaces and `bash -lc`
+  parses the result again. Pass one quoted command string whenever an argument
+  contains spaces: `$DET/devbox.sh 'python3 -m pytest -q -k "not panic" <file>'`.
+- **Git (B5).** Only the superproject works inside devbox: the submodules'
+  `.git` files hold relative paths that do not resolve under `/src`. Run
+  submodule git commands on the host, and configure with
+  `--no-submodule-update`.
+- **pytest (B4).** `Tools/autotest/unittest/conftest.py` puts `Tools/autotest`
+  and then `Tools/scripts` on `sys.path`. Name test files `test_*.py`, always
+  name the files on the command line, and never add an `__init__.py` to that
+  directory: it would shadow the standard library's `unittest`.
+- **flake8.** `$DET/devbox.sh 'cd Tools/autotest && python3 -m flake8 <files>'`
+  uses the fork's `.flake8`. AP_FLAKE8_CLEAN files must report nothing.
+- **astyle (B2).** New C++ files only:
+  `$DET/devbox.sh astyle --options=Tools/CodeStyle/astylerc --dry-run <new files>`
+  must print only `Unchanged` lines. Modified existing files follow their
+  surrounding style; never reformat existing code.
+- **autotest.py in devbox (B7).** The options the service cannot pass
+  (`--sim-budget`, `--sitl-wrapper`) are checked by running `autotest.py` in
+  devbox with `BUILDLOGS=/tmp/bl`, after `$DET/devbox.sh ./waf plane`. These
+  runs are checks of the options, not verdicts; verdicts come from the replica.
+- **`logs/` (H6).** Remove a real `logs/` directory from the worktree before an
+  autotest run there (start the devbox command with `rm -rf logs;`). SITL
+  started by hand in the worktree, for example with `sim_vehicle.py`, leaves
+  one, and the harness symlinks `logs` into its run directory.
+
+## gtests.sh
+
+```sh
+gtests.sh
+```
+
+Builds and runs every `build/sitl/tests/test_*` binary in devbox under a
+`--debug` configure, then always restores
+`./waf configure --board sitl --no-submodule-update` (H3: four upstream death
+tests pass only in the debug build, and `test_baro_atmosphere` differs on
+arm64 without it). Each binary runs in its own directory, as `./waf check`
+runs them, so files a test writes (`test_notchfilter`'s CSVs) stay in `build/`,
+out of the worktree. It prints `FAILED <name>` for each failing binary and, as
+the last line, `gtests: <n> ran, <f> failed`. It exits 0 only if nothing failed
+and both configures succeeded. Rerun a failing binary on its own with
+`$DET/devbox.sh 'cd build/sitl/tests && ./<name>'` to see its output.
+
+## replica.py
+
+```sh
+replica.py [--api URL] [--container NAME] COMMAND ...
+```
+
+Drives the replica's REST API (default `http://127.0.0.1:8000/autotest/api/`,
+container `ap-build-local`). Every command that calls the API first waits up
+to 120 s for `GET status` to answer `"repo_exists": true`, so no step races a
+container that `docker compose up -d` has just (re)started. If it never does,
+the command exits 1 with `replica.py: service not ready`.
+
+- `update [--ref BRANCH]`: `git/update` of BRANCH (default
+  `fcpm/determinism-fix-20261216`) from the `tyr-laboratories` remote. Prints
+  the service's output.
+- `run --vehicle V --tests test.F.T,... --ref REF --commit SHA [--batch-id ID] [--wait]`:
+  submits one batch of full test names at a full 40-hex SHA (`--ref` is passed
+  through unchecked). Prints `replica.py: batch <id> submitted (<n> tests)` on
+  stderr and, without `--wait`, the batch id. With `--wait` it prints
+  `<test>\t<STATE>` per test, sorted, once every test has finished and its
+  worktree is gone in the container, which is when its artifacts are
+  collected.
+- `fetch BATCH --dest DIR`: copies
+  `DIR/<Family>.<Test>/{test.log,meta.json,*.txt,dataflash/*}` out with
+  `docker exec <container> tar`, 25 tests per exec, and writes
+  `DIR/verdicts.tsv` (`test`, `STATE`, `test_id`; sorted).
+- `desktop FETCH_DIR DEST --lane TEXT`: delivers a fetched batch for review
+  (RT-37). `DEST/GREEN/` (SUCCESS) and `DEST/RED/` (anything else) get
+  `<Family>.<Test>.BIN`, the test's largest dataflash BIN, and
+  `<Family>.<Test>.txt`, its `test.log`. It appends `## <basename DEST>`, the
+  lane text and `GREEN <g>, RED <r>` to `dirname(DEST)/README.md`.
+- `check --tests test.F.T,... --lane TEXT [--vehicle Plane] [--ref BRANCH] [--commit SHA]`:
+  the replica check of every task. It runs `update`, then `run --wait` as
+  batch `chk-<sha10>-<k>` at SHA (default: the worktree's HEAD), `fetch` to
+  `$DETFIX_RUNS/<batch>` and `desktop` to `$DETFIX_DESK/<batch>`. `k` is one
+  more than the largest already used by a local `chk-<sha10>-*` directory or a
+  service batch id, so a check killed after it submitted never reuses its id.
+  It prints the verdict lines, then `delivered: <dest>`.
+
+Exit status: 0 ok; 1 for a non-SUCCESS test, an update line ending `FAILED`, a
+missing `test.log`, a service that is not ready, or any other failure; 2 for a
+usage error.
+
+## Tests (B8)
+
+On the host, with the standard library only, against a fake API on 127.0.0.1
+and a fake `docker` (they never touch the replica):
+
+```sh
+python3 -m unittest discover -s docker/local/determinism/tests -t docker/local/determinism
+```
+
+The Python here is checked with flake8 in a throwaway replica container:
+
+```sh
+docker run --rm --network none --entrypoint python3 -v "$DET:/det:ro" \
+    ap-build-local:latest -m flake8 --max-line-length 127 /det
+```
