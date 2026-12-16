@@ -1,0 +1,45 @@
+# Local replica (single developer machine)
+
+Runs the bundled server's SITL **autotest service** in Docker on one machine,
+natively on Apple Silicon (linux/arm64) or x86-64. Same API as the server, at
+`http://127.0.0.1:8000` (bound to the local machine only), so the `ap-build`
+CLI works with `export AP_BUILD_URL=http://127.0.0.1:8000`.
+
+```bash
+EXTPOS_REPO=/path/to/ardupilot-starnav-extpos \
+  docker compose -f docker/local/docker-compose.yml up -d --build
+docker logs -f ap-build-local        # first start seeds the repo (offline)
+```
+
+## How it differs from `docker/bundled`
+
+| | bundled (server) | local replica |
+|---|---|---|
+| Base image | `ardupilot/ardupilot-dev-chibios:v0.1.5` (x86-64 only) | `ubuntu:22.04` (same gcc 11.4 / Python 3.10 / glibc 2.35) |
+| Services | Caddy, CustomBuild + Redis, admin UI, autotest, Tailscale, Cloudflare | autotest only, on port 8000 |
+| Fork access | `tyr-laboratories` over SSH with the server's deploy key | `tyr-laboratories` = the local checkout, mounted read-only at `/host/extpos` |
+| Repo seed | clone of upstream from GitHub | offline clone of the local checkout; `origin` still = upstream ArduPilot |
+| Submodules | GitHub | the local checkout's module stores first, GitHub for the rest |
+| SITL slots | `MAX_SITL_INSTANCES=250` | `MAX_SITL_INSTANCES=16` (override in the environment) |
+| Board ID | container hostname | fixed `/etc/machine-id` |
+
+RT-150: the image maps the two submodule URLs that old fork commits still point
+at the jack7169 account (mavlink, DroneCAN/DSDL) to the local module stores, and
+sends every other jack7169 URL to a dead path, so nothing is fetched from it.
+
+Floating-point results on arm64 differ from the old x86-64 server's, so results
+from that server are not numerically comparable with results from this replica.
+
+## Usual flow
+
+```bash
+# fetch the latest local commits into the replica, then pin the full SHA
+curl -s -X POST http://127.0.0.1:8000/autotest/api/git/update \
+  -H 'Content-Type: application/json' -d '{"remote_name":"tyr-laboratories"}'
+curl -s -X POST http://127.0.0.1:8000/autotest/api/tests/batch \
+  -H 'Content-Type: application/json' \
+  -d '{"vehicle":"Plane","tests":["test.Plane.ThrottleFailsafe"],
+       "remote":"tyr-laboratories","ref":"<branch>","commit":"<full sha>"}'
+```
+
+Evidence: `docker exec ap-build-local tar -C /data -cf - <paths> | tar -xf -`.
