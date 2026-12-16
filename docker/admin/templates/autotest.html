@@ -239,7 +239,7 @@
                     <div class="row g-2 align-items-end mb-4">
                         <div class="col-md-3">
                             <label class="form-label small">Name</label>
-                            <input type="text" class="form-control form-control-sm" id="gitRemoteName" placeholder="jack7169">
+                            <input type="text" class="form-control form-control-sm" id="gitRemoteName" placeholder="tyr-laboratories">
                         </div>
                         <div class="col-md-6">
                             <label class="form-label small">URL</label>
@@ -682,7 +682,7 @@
                     return;
                 }
                 sel.innerHTML = remotes.map(r =>
-                    `<option value="${esc(r)}" ${r === 'jack7169' ? 'selected' : ''}>${esc(r)}</option>`
+                    `<option value="${esc(r)}" ${r === 'tyr-laboratories' ? 'selected' : ''}>${esc(r)}</option>`
                 ).join('');
             } catch (e) {
                 document.getElementById('testRemote').innerHTML = '<option value="origin">origin</option>';

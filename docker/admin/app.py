@@ -271,7 +271,7 @@ CAPABILITIES = {
                     "example_request": {
                         "vehicle": "Plane",
                         "test": "test.PlaneTests1b",
-                        "remote": "jack7169",
+                        "remote": "tyr-laboratories",
                         "ref": "feature/extpos-kalman-fusion",
                         "waf_configure_args": [],
                         "waf_build_args": [],
@@ -337,7 +337,7 @@ CAPABILITIES = {
                         {"name": "ref", "in": "body", "type": "string", "required": False, "description": "Branch, tag, or SHA to checkout", "default": "master"},
                     ],
                     "example_request": {
-                        "remote_name": "jack7169",
+                        "remote_name": "tyr-laboratories",
                         "ref": "master",
                     },
                 },
@@ -380,8 +380,8 @@ CAPABILITIES = {
                         {"name": "url", "in": "body", "type": "string", "required": True, "description": "Remote URL"},
                     ],
                     "example_request": {
-                        "name": "jack7169",
-                        "url": "https://github.com/jack7169/ardupilot-jack.git",
+                        "name": "tyr-laboratories",
+                        "url": "git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git",
                     },
                 },
             ],
@@ -411,8 +411,8 @@ CAPABILITIES = {
                         {"name": "vehicles", "in": "body", "type": "array[object]", "required": True, "description": "Vehicle configurations with releases"},
                     ],
                     "example_request": {
-                        "name": "jack7169",
-                        "url": "https://github.com/jack7169/ardupilot-jack.git",
+                        "name": "tyr-laboratories",
+                        "url": "git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git",
                         "vehicles": [{"name": "Plane", "releases": [{"release_type": "stable", "version_number": "4.5.0", "commit_reference": "v4.5.0"}]}],
                     },
                 },

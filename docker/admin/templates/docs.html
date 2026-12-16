@@ -56,11 +56,11 @@
         <h2><i class="bi bi-github me-2"></i>Source Repositories</h2>
         <div class="row g-3 mb-4">
             <div class="col-md-4">
-                <a href="https://github.com/jack7169/ardupilot-jack" target="_blank" class="text-decoration-none">
+                <a href="https://github.com/Tyr-Laboratories/ardupilot-starnav-extpos" target="_blank" class="text-decoration-none">
                     <div class="card repo-card h-100">
                         <div class="card-body">
-                            <h6 class="card-title"><i class="bi bi-git me-1"></i>jack7169/ardupilot-jack</h6>
-                            <p class="card-text text-muted small">Custom ArduPilot fork with ExtPos/EKF3 feature branches</p>
+                            <h6 class="card-title"><i class="bi bi-git me-1"></i>Tyr-Laboratories/ardupilot-starnav-extpos</h6>
+                            <p class="card-text text-muted small">Tyr Laboratories ArduPilot fork with ExtPos/EKF3 feature branches</p>
                         </div>
                     </div>
                 </a>
@@ -168,8 +168,8 @@ ap-build download &lt;build_id&gt;
 ap-build download &lt;build_id&gt; --output firmware.tar.gz</pre>
 
         <h3>Example workflow</h3>
-        <pre># 1. Find the version ID for jack7169's latest Plane build
-ap-build list versions plane | grep jack7169
+        <pre># 1. Find the version ID for the tyr-laboratories latest Plane build
+ap-build list versions plane | grep tyr-laboratories
 
 # 2. Check available boards
 ap-build list boards plane &lt;version_id&gt;
@@ -189,10 +189,10 @@ ap-build download &lt;build_id&gt;</pre>
 
         <h3>Submit a test</h3>
         <pre># Run a test suite against a branch
-ap-build test submit Plane test.PlaneTests1b --remote jack7169 --ref feature/extpos-kalman-fusion
+ap-build test submit Plane test.PlaneTests1b --remote tyr-laboratories --ref feature/extpos-kalman-fusion
 
 # Test a specific tag
-ap-build test submit Plane test.PlaneTests1b --remote jack7169 --ref Plane-4.5.2
+ap-build test submit Plane test.PlaneTests1b --remote origin --ref Plane-4.7.3
 
 # Test a specific commit
 ap-build test submit Plane test.PlaneTests1b --remote origin --ref abc123def
@@ -226,21 +226,21 @@ ap-build test cancel &lt;test_id&gt;</pre>
 ap-build git remotes
 
 # List branches for a remote
-ap-build git branches --remote jack7169
+ap-build git branches --remote tyr-laboratories
 
 # List tags (optionally for a specific remote)
 ap-build git tags
-ap-build git tags --remote jack7169
+ap-build git tags --remote tyr-laboratories
 
 # Add a new git remote
-ap-build git add-remote jack7169 https://github.com/jack7169/ardupilot-jack.git</pre>
+ap-build git add-remote tyr-laboratories git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git</pre>
 
         <h3>Update (fetch + checkout)</h3>
         <pre># Fetch and checkout a branch
-ap-build git update --remote jack7169 --ref master
+ap-build git update --remote tyr-laboratories --ref master
 
 # Fetch and checkout a tag
-ap-build git update --remote jack7169 --ref Plane-4.5.2
+ap-build git update --remote origin --ref Plane-4.7.3
 
 # Fetch and checkout a commit SHA
 ap-build git update --remote origin --ref abc123def
