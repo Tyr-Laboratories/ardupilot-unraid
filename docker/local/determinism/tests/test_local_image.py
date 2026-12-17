@@ -16,11 +16,27 @@ import unittest
 LOCAL = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 GITCONFIG = "/etc/ardupilot/gitconfig"
 ROOT_FILE = "/etc/passwd"       # a regular file of root's, here and in the image
+# git as a command word: not part of a path (.git, ardupilot.git) or of a name (ap_git, gitconfig-check.sh)
+GIT = re.compile(r"(?<![\w./-])git(?![\w./-])")
 
 
 def read(path):
     with open(path, encoding="utf-8") as f:
         return f.read()
+
+
+def commands(script):
+    '''the lines of a shell script that are not blank or comments'''
+    return [line for line in script.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+
+
+def function(script, name):
+    '''the body of shell function name() { ... } in script, its lines up to
+    the closing brace at the start of a line'''
+    found = re.search(rf"^{name}\(\) {{\n(.*?)\n}}$", script, re.M | re.S)
+    if found is None:
+        raise AssertionError(f"no function {name} in the script")
+    return found.group(1)
 
 
 class LocalImageTest(unittest.TestCase):
@@ -61,7 +77,7 @@ class LocalImageTest(unittest.TestCase):
         self.assertIn(run, entrypoint)
         commands = [line for line in entrypoint.splitlines() if line.strip() and not line.lstrip().startswith("#")]
         self.assertEqual(commands[:2], ["set -e", run.strip()])
-        self.assertLess(1, next(n for n, line in enumerate(commands) if re.search(r"\bgit\b", line)))
+        self.assertLess(1, next(n for n, line in enumerate(commands) if GIT.search(line)))
         self.assertIn("COPY docker/local/gitconfig-check.sh /usr/local/sbin/\n", read(os.path.join(LOCAL, "Dockerfile")))
 
     def test_gitconfig_check_mode(self):
@@ -79,6 +95,16 @@ class LocalImageTest(unittest.TestCase):
                     self.assertEqual((proc.returncode, proc.stdout, proc.stderr.count("\n")), (rc, "", rc))
             proc = subprocess.run(["sh", check, os.path.join(tmp, "gitconfig-644")], capture_output=True, text=True)
             self.assertEqual(proc.returncode, 1)        # not root's
+
+    def test_entrypoint_git_as_service_user(self):
+        # WP8 hostile fix, follow-up 2: no git in the image runs as root. Every git the entrypoint runs goes through
+        # ap_git, whose body runs it as the service user; no other line of the entrypoint names git
+        entrypoint = read(os.path.join(LOCAL, "entrypoint.sh"))
+        body = function(entrypoint, "ap_git")
+        self.assertTrue(body.strip().startswith("gosu ardupilot "), body)
+        gits = [line for line in commands(entrypoint) if GIT.search(line)]
+        self.assertEqual(gits, [line for line in body.splitlines() if GIT.search(line)])
+        self.assertGreaterEqual(len(re.findall(r"\bap_git\b", entrypoint)), 8)
 
     def test_service_has_no_user_site(self):
         # WP8 hostile fix, follow-up: the service runs with PYTHONNOUSERSITE=1, so neither its own Python nor a

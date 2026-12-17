@@ -19,28 +19,31 @@ for dir in /data/autotest-workdir /data/autotest-results /data/buildlogs "$G"; d
     chown ardupilot:ardupilot "$dir" 2>/dev/null || true
 done
 
-as_ap() { gosu ardupilot "$@"; }
+# Every git here runs as the service user: no git in the image runs as root
+ap_git() {
+    gosu ardupilot git "$@"
+}
 
 if [ ! -e "$G/waf" ] && [ -d "$H/.git" ]; then
     echo "[entrypoint] seeding $G from $H (offline)"
     find "$G" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
-    as_ap git clone --no-checkout "$H" "$G"
-    as_ap git -C "$G" remote rename origin tyr-laboratories
-    as_ap git -C "$G" remote add origin https://github.com/ArduPilot/ardupilot.git
-    as_ap git -C "$G" checkout --detach HEAD
+    ap_git clone --no-checkout "$H" "$G"
+    ap_git -C "$G" remote rename origin tyr-laboratories
+    ap_git -C "$G" remote add origin https://github.com/ArduPilot/ardupilot.git
+    ap_git -C "$G" checkout --detach HEAD
     # Point each submodule URL at the matching local module store for this
     # one command (the image's global config already maps the jack7169 ones).
     REWRITES=""
     for cfg in $(find "$H/.git/modules" -maxdepth 8 -name config -type f); do
         s=$(dirname "$cfg")
         [ -f "$s/HEAD" ] || continue
-        u=$(git config --file "$cfg" remote.origin.url 2>/dev/null) || continue
+        u=$(ap_git config --file "$cfg" remote.origin.url 2>/dev/null) || continue
         case "$u" in *jack7169*) continue ;; esac
         REWRITES="$REWRITES -c url.$s.insteadOf=$u"
     done
     # shellcheck disable=SC2086
-    as_ap git -C "$G" $REWRITES submodule update --init --recursive
-    echo "[entrypoint] seed complete: $(as_ap git -C "$G" rev-parse HEAD)"
+    ap_git -C "$G" $REWRITES submodule update --init --recursive
+    echo "[entrypoint] seed complete: $(ap_git -C "$G" rev-parse HEAD)"
 fi
 
 exec "$@"
