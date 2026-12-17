@@ -832,6 +832,22 @@ class TestRunner(unittest.TestCase):
         self.assertEqual((stat.S_ISDIR(mode.st_mode), mode.st_uid, stat.S_IMODE(mode.st_mode), os.listdir(home)),
                          (True, os.getuid(), 0o500, []))
 
+    def test_clean_environment_is_the_default(self):
+        '''a process the service starts runs in the clean environment unless
+        the call says why it keeps the service's own, so a new call site that
+        runs the repository's code cannot inherit the service's environment by
+        omission (WP8 hostile fix, round 1)'''
+        tmp = self.tmpdir()
+        marker, variables = self.service_environment(tmp)
+        self.set_app("CLEAN_HOME", tmp / "clean-home")
+        show = ["python3", "-c", "import json, os; print(json.dumps(dict(os.environ)))"]
+        rc, out = asyncio.run(app.run_cmd(show))
+        self.assertEqual((rc, json.loads(out)), (0, dict(CLEAN_ENV, HOME=str(tmp / "clean-home"))))
+        for reason in (app.SHARED_REPO_GIT, app.SUDO_MOUNT):
+            with self.subTest(keep_env=reason):
+                rc, out = asyncio.run(app.run_cmd(show, keep_env=reason))
+                self.assertEqual((rc, {name: json.loads(out).get(name) for name in variables}), (0, variables))
+
     @staticmethod
     def markers(marker):
         '''the programs that loaded the plant, one per line'''

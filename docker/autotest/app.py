@@ -129,6 +129,11 @@ WAF_LOCK = ".lock-waf_linux_build"
 # only root writes (docker/local/Dockerfile)
 CLEAN_HOME = WORKDIR / "clean-home"
 CLEAN_GITCONFIG = "/etc/ardupilot/gitconfig"
+# Why a process the service starts keeps the service's own environment (run_cmd's
+# keep_env, _spawn_env); every other process runs in _clean_env()
+SHARED_REPO_GIT = ("git on the shared repo itself: fetching and resolving refs use the service's remotes and "
+                   "credentials, and run none of the repository's code")
+SUDO_MOUNT = "sudo mount or umount: sudo resets the environment itself, and neither runs the repository's code"
 
 # Cache of failed build keys to avoid retrying broken builds.
 # Cleared on container restart. Key -> error message.
@@ -247,7 +252,7 @@ async def startup():
                 # Find full commit SHA
                 rc, out = await run_cmd(
                     ["git", "rev-parse", commit_prefix],
-                    cwd=ARDUPILOT_DIR, timeout=10,
+                    cwd=ARDUPILOT_DIR, timeout=10, keep_env=SHARED_REPO_GIT,
                 )
                 commit = out.strip() if rc == 0 else commit_prefix
                 template_cache[commit] = {"path": tpl, "last_used": time.time()}
@@ -259,16 +264,18 @@ async def startup():
             oldest_key = min(template_cache, key=lambda k: template_cache[k]["last_used"])
             oldest = template_cache.pop(oldest_key)
             try:
-                await run_cmd(["git", "worktree", "unlock", str(oldest["path"])], cwd=ARDUPILOT_DIR, timeout=10)
+                await run_cmd(["git", "worktree", "unlock", str(oldest["path"])], cwd=ARDUPILOT_DIR, timeout=10,
+                              keep_env=SHARED_REPO_GIT)
             except Exception:
                 pass
             try:
-                await run_cmd(["git", "worktree", "remove", "--force", str(oldest["path"])], cwd=ARDUPILOT_DIR, timeout=30)
+                await run_cmd(["git", "worktree", "remove", "--force", str(oldest["path"])], cwd=ARDUPILOT_DIR,
+                              timeout=30, keep_env=SHARED_REPO_GIT)
             except Exception:
                 shutil.rmtree(oldest["path"], ignore_errors=True)
             logger.info(f"Startup eviction: source template {oldest_key[:12]}")
 
-        await run_cmd(["git", "worktree", "prune"], cwd=ARDUPILOT_DIR)
+        await run_cmd(["git", "worktree", "prune"], cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT)
     logger.info("Startup cleanup complete")
 
 
@@ -510,21 +517,27 @@ def _make_clean_home():
         raise RuntimeError(f"{CLEAN_HOME}, the HOME of the repository's code, is not empty: {', '.join(names)}")
 
 
+def _spawn_env(keep_env: str | None) -> dict[str, str] | None:
+    """The environment of a process the service starts: _clean_env(), with
+    its HOME made (or found) empty first, unless keep_env says why the process
+    keeps the service's own (None: inherited)."""
+    if keep_env:
+        return None
+    _make_clean_home()
+    return _clean_env()
+
+
 async def run_cmd(cmd: list[str], cwd: str | Path | None = None,
                   timeout: int = 300, log_cb=None,
-                  preexec_fn=None, clean: bool = False) -> tuple[int, str]:
-    # clean: run cmd in _clean_env() (making a commit's templates, listing the test suites)
-    env = None
-    if clean:
-        _make_clean_home()
-        env = _clean_env()
+                  preexec_fn=None, keep_env: str | None = None) -> tuple[int, str]:
+    # keep_env: why cmd keeps the service's environment; without it, cmd runs in _clean_env()
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
         cwd=cwd,
         preexec_fn=preexec_fn,
-        env=env,
+        env=_spawn_env(keep_env),
     )
     try:
         if log_cb:
@@ -562,7 +575,7 @@ async def ensure_repo(log_cb=None):
         rc, out = await run_cmd(
             ["git", "clone", "--progress", "--recurse-submodules",
              "https://github.com/ArduPilot/ardupilot.git", str(ARDUPILOT_DIR)],
-            timeout=600, log_cb=log_cb,
+            timeout=600, log_cb=log_cb, keep_env=SHARED_REPO_GIT,
         )
         if rc != 0:
             raise RuntimeError(f"Failed to clone: {out}")
@@ -579,7 +592,7 @@ async def ensure_repo(log_cb=None):
         rc, out = await run_cmd(
             ["git", "submodule", "update", "--init", "--recursive",
              "--depth", "1", f"--jobs={cpu_count}"],
-            cwd=ARDUPILOT_DIR, timeout=600, log_cb=log_cb,
+            cwd=ARDUPILOT_DIR, timeout=600, log_cb=log_cb, keep_env=SHARED_REPO_GIT,
         )
         if rc != 0:
             logger.warning(f"Submodule init issue: {out}")
@@ -594,12 +607,12 @@ async def commit_is_local(commit_or_ref: str, remote_name: str) -> tuple[bool, s
     # Try as full SHA or tag
     rc, out = await run_cmd(
         ["git", "cat-file", "-t", commit_or_ref],
-        cwd=ARDUPILOT_DIR,
+        cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT,
     )
     if rc == 0:
         rc2, sha = await run_cmd(
             ["git", "rev-parse", "--verify", f"{commit_or_ref}^{{commit}}"],
-            cwd=ARDUPILOT_DIR,
+            cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT,
         )
         if rc2 == 0:
             return True, sha.strip()
@@ -608,7 +621,7 @@ async def commit_is_local(commit_or_ref: str, remote_name: str) -> tuple[bool, s
     if len(commit_or_ref) < 40:
         rc, out = await run_cmd(
             ["git", "rev-parse", "--verify", f"refs/remotes/{remote_name}/{commit_or_ref}"],
-            cwd=ARDUPILOT_DIR,
+            cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT,
         )
         if rc == 0:
             return True, out.strip()
@@ -623,12 +636,12 @@ async def fetch_remote(remote_name: str, remote_url: str | None = None, ref: str
 
     if remote_url:
         rc, out = await run_cmd(
-            ["git", "remote", "get-url", remote_name], cwd=ARDUPILOT_DIR
+            ["git", "remote", "get-url", remote_name], cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT
         )
         if rc != 0:
             rc, out = await run_cmd(
                 ["git", "remote", "add", remote_name, remote_url],
-                cwd=ARDUPILOT_DIR,
+                cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT,
             )
             output_lines.append(f"Added remote {remote_name}: {remote_url}")
         else:
@@ -636,7 +649,7 @@ async def fetch_remote(remote_name: str, remote_url: str | None = None, ref: str
             if current_url != remote_url:
                 await run_cmd(
                     ["git", "remote", "set-url", remote_name, remote_url],
-                    cwd=ARDUPILOT_DIR,
+                    cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT,
                 )
                 output_lines.append(
                     f"Updated remote {remote_name}: {current_url} -> {remote_url}"
@@ -658,7 +671,7 @@ async def fetch_remote(remote_name: str, remote_url: str | None = None, ref: str
             try:
                 result = subprocess.run(
                     fetch_cmd, cwd=ARDUPILOT_DIR,
-                    capture_output=True, timeout=300,
+                    capture_output=True, timeout=300, env=_spawn_env(SHARED_REPO_GIT),
                 )
                 return result.returncode, (result.stdout + result.stderr).decode(errors="replace")
             finally:
@@ -677,14 +690,14 @@ async def resolve_ref(remote_name: str, ref: str) -> str:
     if len(ref) < 40:
         rc, out = await run_cmd(
             ["git", "rev-parse", "--verify", f"{remote_name}/{ref}"],
-            cwd=ARDUPILOT_DIR,
+            cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT,
         )
         if rc == 0:
             return out.strip()
 
     rc, out = await run_cmd(
         ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"],
-        cwd=ARDUPILOT_DIR,
+        cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT,
     )
     if rc == 0:
         return out.strip()
@@ -723,16 +736,16 @@ async def get_or_create_template(commit: str, log_cb=None) -> Path:
     if evict_entry:
         await run_cmd(
             ["git", "worktree", "unlock", str(evict_entry["path"])],
-            cwd=ARDUPILOT_DIR, timeout=10, clean=True,
+            cwd=ARDUPILOT_DIR, timeout=10,
         )
         rc, _ = await run_cmd(
             ["git", "worktree", "remove", "--force", str(evict_entry["path"])],
-            cwd=ARDUPILOT_DIR, timeout=60, clean=True,
+            cwd=ARDUPILOT_DIR, timeout=60,
         )
         if rc != 0:
             loop = asyncio.get_event_loop()
             await loop.run_in_executor(None, shutil.rmtree, evict_entry["path"], True)
-        await run_cmd(["git", "worktree", "prune"], cwd=ARDUPILOT_DIR, clean=True)
+        await run_cmd(["git", "worktree", "prune"], cwd=ARDUPILOT_DIR)
 
     # Create template worktree
     tpl_path = TEMPLATES_DIR / f"tpl-{commit[:12]}"
@@ -743,15 +756,15 @@ async def get_or_create_template(commit: str, log_cb=None) -> Path:
     # Unlock any stale lock and prune missing worktrees before creating
     await run_cmd(
         ["git", "worktree", "unlock", str(tpl_path)],
-        cwd=ARDUPILOT_DIR, timeout=10, clean=True,
+        cwd=ARDUPILOT_DIR, timeout=10,
     )
-    await run_cmd(["git", "worktree", "prune"], cwd=ARDUPILOT_DIR, timeout=30, clean=True)
+    await run_cmd(["git", "worktree", "prune"], cwd=ARDUPILOT_DIR, timeout=30)
 
     if log_cb:
         log_cb(f"  Creating worktree at {tpl_path.name}...\n")
     rc, out = await run_cmd(
         ["git", "worktree", "add", "--force", "--detach", str(tpl_path), commit],
-        cwd=ARDUPILOT_DIR, timeout=120, log_cb=log_cb, clean=True,
+        cwd=ARDUPILOT_DIR, timeout=120, log_cb=log_cb,
     )
     if rc != 0:
         raise RuntimeError(f"Failed to create template worktree: {out}")
@@ -781,7 +794,7 @@ async def get_or_create_template(commit: str, log_cb=None) -> Path:
         modules_dest = actual_gitdir / "modules"
         rc, out = await run_cmd(
             ["cp", "-a", "--reflink=auto", str(main_modules), str(modules_dest)],
-            timeout=120, log_cb=log_cb, clean=True,
+            timeout=120, log_cb=log_cb,
         )
         if rc != 0:
             logger.warning(f"Failed to copy modules, falling back to remote fetch: {out}")
@@ -790,7 +803,7 @@ async def get_or_create_template(commit: str, log_cb=None) -> Path:
             log_cb(f"  Initializing submodule working trees...\n")
         rc, out = await run_cmd(
             ["git", "submodule", "update", "--init", "--recursive"],
-            cwd=tpl_path, timeout=300, log_cb=log_cb, clean=True,
+            cwd=tpl_path, timeout=300, log_cb=log_cb,
         )
     else:
         # Fallback: no cached modules, fetch from remote
@@ -800,7 +813,7 @@ async def get_or_create_template(commit: str, log_cb=None) -> Path:
         rc, out = await run_cmd(
             ["git", "submodule", "update", "--init", "--recursive",
              "--depth", "1", f"--jobs={cpu_count}"],
-            cwd=tpl_path, timeout=300, log_cb=log_cb, clean=True,
+            cwd=tpl_path, timeout=300, log_cb=log_cb,
         )
     if rc != 0:
         logger.warning(f"Submodule update issue for template {commit[:12]}: {out}")
@@ -808,7 +821,7 @@ async def get_or_create_template(commit: str, log_cb=None) -> Path:
     # Lock the template so it's not accidentally pruned
     await run_cmd(
         ["git", "worktree", "lock", str(tpl_path)],
-        cwd=ARDUPILOT_DIR, timeout=10, clean=True,
+        cwd=ARDUPILOT_DIR, timeout=10,
     )
 
     async with _template_cache_guard:
@@ -833,7 +846,7 @@ async def overlay_mount(lower: Path, dest: Path) -> Path:
         ["sudo", "mount", "-t", "overlay", "overlay",
          "-o", f"lowerdir={lower},upperdir={upper},workdir={work}",
          str(dest)],
-        timeout=10,
+        timeout=10, keep_env=SUDO_MOUNT,
     )
     if rc != 0:
         # Fallback to cp if overlay not available
@@ -881,9 +894,10 @@ def _clear_overlay_work(test_id: str):
     mount = subprocess.run(
         ["sudo", "mount", "-t", "overlay", "overlay",
          "-o", f"lowerdir={copy_path},upperdir={upper},workdir={inner.parent}", str(copy_path)],
-        capture_output=True, timeout=10)
+        capture_output=True, timeout=10, env=_spawn_env(SUDO_MOUNT))
     if mount.returncode == 0:
-        subprocess.run(["sudo", "umount", str(copy_path)], capture_output=True, timeout=10)
+        subprocess.run(["sudo", "umount", str(copy_path)], capture_output=True, timeout=10,
+                       env=_spawn_env(SUDO_MOUNT))
     try:
         os.rmdir(inner)
     except OSError as e:
@@ -899,7 +913,7 @@ def cleanup_test_copy(test_id: str):
 
     # Unmount overlay first (ignore error if it was a plain copy)
     subprocess.run(["sudo", "umount", str(copy_path)],
-                   capture_output=True, timeout=10)
+                   capture_output=True, timeout=10, env=_spawn_env(SUDO_MOUNT))
     _clear_overlay_work(test_id)
 
     for p in (copy_path, upper, work):
@@ -1031,7 +1045,7 @@ async def get_or_create_build_template(
         log_cb(f"Copying source template to build dir...\n")
     rc, out = await run_cmd(
         ["cp", "-a", "--reflink=auto", str(source_template), str(bld_path)],
-        timeout=300, clean=True,
+        timeout=300,
     )
     if rc != 0:
         raise RuntimeError(f"Failed to copy source template: {out}")
@@ -1046,7 +1060,7 @@ async def get_or_create_build_template(
         log_cb(f"=== Configure: {' '.join(configure_cmd)} ===\n")
 
     rc, out = await run_cmd(configure_cmd, cwd=bld_path, timeout=120,
-                            log_cb=log_cb, clean=True)
+                            log_cb=log_cb)
     if rc != 0:
         loop = asyncio.get_event_loop()
         await loop.run_in_executor(None, shutil.rmtree, bld_path, True)
@@ -1063,7 +1077,7 @@ async def get_or_create_build_template(
         log_cb(f"=== Build: {' '.join(build_cmd)} ===\n")
 
     rc, out = await run_cmd(build_cmd, cwd=bld_path, timeout=600,
-                            log_cb=log_cb, preexec_fn=_worker_cpu_affinity, clean=True)
+                            log_cb=log_cb, preexec_fn=_worker_cpu_affinity)
     if rc != 0:
         loop = asyncio.get_event_loop()
         await loop.run_in_executor(None, shutil.rmtree, bld_path, True)
@@ -1085,7 +1099,7 @@ async def get_or_create_build_template(
     await run_cmd(
         ["python3", "-m", "compileall", "-q", "-j", "4",
          "Tools/autotest", "libraries/AP_HAL_SITL"],
-        cwd=bld_path, timeout=60, log_cb=log_cb, clean=True,
+        cwd=bld_path, timeout=60, log_cb=log_cb,
     )
 
     async with _build_cache_guard:
@@ -1433,6 +1447,9 @@ async def run_test_async(test_id: str, vehicle: str, test_target: str,
                 # the SIM_DETERMINISTIC patch.  High enough that SITL never
                 # sleeps between frames.
                 try:
+                    # the test's own process keeps the service's environment, with its own
+                    # variables (test_env): its autotest.py re-execs under harness_env
+                    # (Tools/autotest/lockstep/hermetic.py), which replaces it
                     proc = await asyncio.create_subprocess_exec(
                         "python3", "Tools/autotest/autotest.py",
                         "--speedup", "100",
@@ -1586,7 +1603,7 @@ async def list_test_vehicles():
         return {"vehicles": []}
     rc, out = await run_cmd(
         ["python3", "Tools/autotest/autotest.py", "--list-vehicles-test"],
-        cwd=ARDUPILOT_DIR, timeout=30, clean=True,
+        cwd=ARDUPILOT_DIR, timeout=30,
     )
     if rc != 0:
         return {"vehicles": []}
@@ -1624,7 +1641,7 @@ async def _get_subtests(vehicle: str) -> list[str]:
         return []
     rc, out = await run_cmd(
         ["python3", "-c", _LIST_SUBTESTS_SNIPPET, vehicle],
-        cwd=ARDUPILOT_DIR, timeout=30, clean=True,
+        cwd=ARDUPILOT_DIR, timeout=30,
     )
     if rc != 0:
         return []
@@ -1651,7 +1668,7 @@ async def list_test_suites():
         return {"suites": []}
     rc, out = await run_cmd(
         ["python3", "Tools/autotest/autotest.py", "--list"],
-        cwd=ARDUPILOT_DIR, timeout=30, clean=True,
+        cwd=ARDUPILOT_DIR, timeout=30,
     )
     if rc != 0:
         return {"suites": []}
@@ -1890,7 +1907,7 @@ async def _sync_test_to_admin(remote: str, vehicle: str, ref: str):
     try:
         # Get remote URL from git config
         rc, url = await run_cmd(
-            ["git", "remote", "get-url", remote], cwd=ARDUPILOT_DIR
+            ["git", "remote", "get-url", remote], cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT
         )
         if rc != 0:
             return
@@ -2202,13 +2219,13 @@ async def api_git_update(req: GitUpdateRequest):
     if len(req.ref) < 40:
         rc, _ = await run_cmd(
             ["git", "rev-parse", "--verify", f"{req.remote_name}/{req.ref}"],
-            cwd=ARDUPILOT_DIR,
+            cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT,
         )
         if rc == 0:
             checkout_ref = f"{req.remote_name}/{req.ref}"
 
     rc, out = await run_cmd(
-        ["git", "checkout", "-f", checkout_ref], cwd=ARDUPILOT_DIR
+        ["git", "checkout", "-f", checkout_ref], cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT
     )
     checkout_out = f"Checkout {checkout_ref}: {'OK' if rc == 0 else 'FAILED'}"
     if rc != 0:
@@ -2216,11 +2233,11 @@ async def api_git_update(req: GitUpdateRequest):
 
     rc, out = await run_cmd(
         ["git", "submodule", "update", "--init", "--recursive"],
-        cwd=ARDUPILOT_DIR, timeout=300,
+        cwd=ARDUPILOT_DIR, timeout=300, keep_env=SHARED_REPO_GIT,
     )
     sub_out = f"Submodules: {'OK' if rc == 0 else 'FAILED'}"
 
-    rc, out = await run_cmd(["git", "log", "--oneline", "-1"], cwd=ARDUPILOT_DIR)
+    rc, out = await run_cmd(["git", "log", "--oneline", "-1"], cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT)
     head_out = f"HEAD: {out.strip()}"
 
     return {
@@ -2233,7 +2250,7 @@ async def api_git_update(req: GitUpdateRequest):
 async def list_git_remotes():
     if not (ARDUPILOT_DIR / "waf").exists():
         return {"remotes": {}}
-    rc, out = await run_cmd(["git", "remote", "-v"], cwd=ARDUPILOT_DIR)
+    rc, out = await run_cmd(["git", "remote", "-v"], cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT)
     remotes = {}
     for line in out.strip().splitlines():
         parts = line.split()
@@ -2247,7 +2264,7 @@ async def list_git_branches(remote: str = "origin"):
     if not (ARDUPILOT_DIR / "waf").exists():
         return {"branches": []}
     rc, out = await run_cmd(
-        ["git", "branch", "-r", "--list", f"{remote}/*"], cwd=ARDUPILOT_DIR
+        ["git", "branch", "-r", "--list", f"{remote}/*"], cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT
     )
     branches = [
         b.strip().removeprefix(f"{remote}/")
@@ -2263,9 +2280,9 @@ async def list_git_tags(remote: str | None = None):
         return {"tags": []}
     if remote:
         await run_cmd(
-            ["git", "fetch", remote, "--tags"], cwd=ARDUPILOT_DIR, timeout=120
+            ["git", "fetch", remote, "--tags"], cwd=ARDUPILOT_DIR, timeout=120, keep_env=SHARED_REPO_GIT
         )
-    rc, out = await run_cmd(["git", "tag", "--sort=-creatordate"], cwd=ARDUPILOT_DIR)
+    rc, out = await run_cmd(["git", "tag", "--sort=-creatordate"], cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT)
     tags = [t.strip() for t in out.strip().splitlines() if t.strip()]
     return {"tags": tags[:200]}
 
@@ -2274,20 +2291,20 @@ async def list_git_tags(remote: str | None = None):
 async def add_git_remote(req: AddRemoteRequest):
     await ensure_repo()
     rc, _ = await run_cmd(
-        ["git", "remote", "get-url", req.name], cwd=ARDUPILOT_DIR
+        ["git", "remote", "get-url", req.name], cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT
     )
     if rc == 0:
         raise HTTPException(400, f"Remote '{req.name}' already exists")
 
     rc, out = await run_cmd(
-        ["git", "remote", "add", req.name, req.url], cwd=ARDUPILOT_DIR
+        ["git", "remote", "add", req.name, req.url], cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT
     )
     if rc != 0:
         raise HTTPException(400, f"Failed to add remote: {out}")
 
     rc, out = await run_cmd(
         ["git", "fetch", req.name, "--tags"],
-        cwd=ARDUPILOT_DIR, timeout=300,
+        cwd=ARDUPILOT_DIR, timeout=300, keep_env=SHARED_REPO_GIT,
     )
 
     # Sync to admin panel so the remote appears in the UI

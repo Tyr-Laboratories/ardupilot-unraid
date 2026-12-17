@@ -30,15 +30,19 @@ sends every other jack7169 URL to a dead path, so nothing is fetched from it.
 The service runs the repository's code for itself (to make a commit's
 templates: git's checkouts, waf's configure and build, bytecode compilation;
 and to list the test suites) in a fixed environment, `_clean_env` in
-`docker/autotest/app.py`. Its `HOME` is `/data/autotest-workdir/clean-home`,
-an empty directory that only the service can write (mode 0500), with
-`PYTHONNOUSERSITE=1`, and nothing comes from the service's own environment. So
-no file in the service user's home, such as a `~/.pymavlink/mavextra.py`
-(which pymavlink loads), and no user site-packages reach a build. Git there
-reads the RT-150 mappings from the image's `/etc/ardupilot/gitconfig`, which
-the service user's global config includes too. When the service starts, it
-drops each build template whose configure ran in another environment (waf's
-lock file records it); the template is rebuilt when next used.
+`docker/autotest/app.py`. It is the default for every process the service
+starts: a call keeps the service's own environment only when it says why (git
+on the shared repo itself, sudo mount and umount, and a test's own process,
+whose `autotest.py` re-executes in the harness's environment). Its `HOME` is
+`/data/autotest-workdir/clean-home`, an empty directory that only the service
+can write (mode 0500), with `PYTHONNOUSERSITE=1`, and nothing comes from the
+service's own environment. So no file in the service user's home, such as a
+`~/.pymavlink/mavextra.py` (which pymavlink loads), and no user site-packages
+reach a build. Git there reads the RT-150 mappings from the image's
+`/etc/ardupilot/gitconfig`, which the service user's global config includes
+too. When the service starts, it drops each build template whose configure ran
+in another environment (waf's lock file records it); the template is rebuilt
+when next used.
 
 Each test runs in a private user and mount namespace in which its copy is also
 mounted at its build template's path (`_copy_at_template` in
