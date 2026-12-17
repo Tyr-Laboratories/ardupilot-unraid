@@ -12,12 +12,16 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 LOCAL = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 GITCONFIG = "/etc/ardupilot/gitconfig"
 ROOT_FILE = "/etc/passwd"       # a regular file of root's, here and in the image
 IMAGE = "ap-build-local:latest"
 SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+IN_IMAGE_TIMEOUT_S = 300
+# ap_git's whole body: one line, every git the entrypoint runs, as the service user
+AP_GIT_BODY = '    gosu ardupilot env -u GIT_CONFIG_NOSYSTEM GIT_CONFIG_SYSTEM=/etc/ardupilot/gitconfig git "$@"'
 # git named as a command, by absolute path (/usr/bin/git) or as git-<command> (git-config) too; not .git,
 # ardupilot.git, ap_git, gitconfig or github
 GIT = re.compile(r"(?<![\w.-])git(?![\w.])")
@@ -35,13 +39,17 @@ def commands(script):
 
 def in_image(script, user, *mounts):
     '''script, run by sh in a throwaway container of IMAGE as user, with no
-    network and the given -v mounts; its CompletedProcess. The image's own
+    network and the given -v mounts; its CompletedProcess. docker never pulls
+    IMAGE, so a missing image fails at once without the network, and the run
+    is given IN_IMAGE_TIMEOUT_S. The image's own
     git (2.34.1) differs from the host's: its git-submodule is a shell script
     that clears GIT_CONFIG_COUNT before it recurses.'''
-    argv = ["docker", "run", "--rm", "--network", "none", "--user", user, "--tmpfs", "/tmp:rw,exec,mode=1777"]
+    argv = ["docker", "run", "--rm", "--pull", "never", "--network", "none", "--user", user,
+            "--tmpfs", "/tmp:rw,exec,mode=1777"]
     for mount in mounts:
         argv += ["-v", mount]
-    return subprocess.run(argv + ["--entrypoint", "sh", IMAGE, "-c", script], capture_output=True, text=True)
+    return subprocess.run(argv + ["--entrypoint", "sh", IMAGE, "-c", script], capture_output=True, text=True,
+                          timeout=IN_IMAGE_TIMEOUT_S)
 
 
 # Made in the image as the service user: stores of three repositories, where outer has a submodule at a jack7169 URL
@@ -70,10 +78,13 @@ set +e
 
 
 def git_outside(script, name):
-    '''the lines of a shell script, outside function name's body, that name
-    git as a command'''
-    allowed = [line for line in function(script, name).splitlines() if GIT.search(line)]
-    return [line for line in commands(script) if GIT.search(line) and line not in allowed]
+    '''the lines of a shell script that name git as a command, outside
+    function name's definition: that definition is taken out once, at its
+    place, so a copy of its lines elsewhere is reported'''
+    found = re.search(rf"^{name}\(\) {{\n.*?\n}}$", script, re.M | re.S)
+    if found is None:
+        raise AssertionError(f"no function {name} in the script")
+    return [line for line in commands(script[:found.start()] + script[found.end():]) if GIT.search(line)]
 
 
 def function(script, name):
@@ -147,17 +158,53 @@ class LocalImageTest(unittest.TestCase):
         # WP8 hostile fix, follow-up 2: no git the entrypoint runs does so as root. Every one goes through ap_git,
         # whose body runs it as the service user; no other line of the entrypoint names git
         entrypoint = read(os.path.join(LOCAL, "entrypoint.sh"))
-        body = function(entrypoint, "ap_git")
-        self.assertTrue(body.strip().startswith("gosu ardupilot "), body)
-        self.assertEqual(git_outside(entrypoint, "ap_git"), [])
+        self.assert_git_as_service_user(entrypoint)
         self.assertGreaterEqual(len(re.findall(r"\bap_git\b", entrypoint)), 8)
         # fix round 2: the scan sees git however a line names it, by absolute path or as git-<command> too: each line,
         # added to the entrypoint to run as root, is the one it reports
         for line in ('        u=$(/usr/bin/git config --file "$cfg" remote.origin.url 2>/dev/null) || continue',
-                     '/usr/lib/git-core/git-config --file "$cfg" remote.origin.url', 'git-config --list', 'git config --list'):
+                     '/usr/lib/git-core/git-config --file "$cfg" remote.origin.url', 'git-config --list', 'git config --list',
+                     AP_GIT_BODY):      # final round: a copy of ap_git's own line, outside it, is reported too
             with self.subTest(line=line):
                 scratch = entrypoint.replace('\nexec "$@"', f'\n{line}\nexec "$@"')
                 self.assertEqual(git_outside(scratch, "ap_git"), [line])
+
+    def assert_git_as_service_user(self, entrypoint):
+        '''ap_git's whole body is AP_GIT_BODY, and no line outside it names git
+        as a command'''
+        self.assertEqual(function(entrypoint, "ap_git"), AP_GIT_BODY)
+        self.assertEqual(git_outside(entrypoint, "ap_git"), [])
+
+    def test_entrypoint_git_body_is_one_line(self):
+        # WP8 hostile fix, final round: ap_git's body must be exactly its one line. A root git added inside ap_git as a
+        # second line fails the check, as does a copy of ap_git's own line outside it
+        entrypoint = read(os.path.join(LOCAL, "entrypoint.sh"))
+        root_git = "    /usr/bin/git config --global user.name root"
+        for name, old, new in (("a second line in ap_git", AP_GIT_BODY + "\n}", f"{AP_GIT_BODY}\n{root_git}\n}}"),
+                               ("a copy of its line outside", '\nexec "$@"', f'\n{AP_GIT_BODY}\nexec "$@"')):
+            with self.subTest(name):
+                self.assertEqual(entrypoint.count(old), 1)
+                with self.assertRaises(AssertionError):
+                    self.assert_git_as_service_user(entrypoint.replace(old, new))
+
+    def test_in_image_never_pulls(self):
+        # WP8 hostile fix, final round: in_image tells docker never to pull and gives the run a timeout, so a missing
+        # image fails the test at once, without reaching the network
+        calls = []
+
+        def fake_run(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        with mock.patch.object(subprocess, "run", fake_run):
+            in_image("true", "ardupilot")
+        (argv, kwargs), = calls
+        self.assertEqual(argv[argv.index("--pull"):argv.index("--pull") + 2], ["--pull", "never"])
+        self.assertLess(argv.index("--pull"), argv.index(IMAGE))
+        self.assertEqual(kwargs.get("timeout"), IN_IMAGE_TIMEOUT_S)
+        with mock.patch(f"{__name__}.IMAGE", "ap-build-local:no-such-tag"):
+            proc = in_image("true", "ardupilot")
+        self.assertEqual(proc.returncode, 125, proc.stderr)
+        self.assertNotIn("Pulling", proc.stdout + proc.stderr)
 
     def test_entrypoint_git_loads_gitconfig(self):
         # WP8 hostile fix, follow-up 2: ap_git reads GITCONFIG as its system config, so the entrypoint's git rewrites a
