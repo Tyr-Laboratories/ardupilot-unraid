@@ -468,22 +468,27 @@ difference is fixed at its source, never filtered out of the comparison.
 
 `classify.py run --det DIR [--det-rerun DIR] --control DIR DIR --stock DIR [DIR ...] --stock-universe FILE --out TSV`
 classifies each RED of `--det`. The first class that applies wins: DET-UNSTABLE,
-INFRA, INTENTIONAL, LAYER-DEFECT, UNEXPLAINED, TEST-DEFECT, FORK-DEFECT; then,
-for a stock test, UNEXPLAINED, FORK-BEHAVIOR, STOCK-ALSO-FAILS or UNEXPLAINED;
-otherwise FORK-ONLY-FAILS. The script's docstring defines each. D2 fails on any
-LAYER-DEFECT; D3 on any DET-UNSTABLE, INFRA or UNEXPLAINED. There is no ENV
-class: the replica is where verdicts come from (RT-166), so a RED caused by its
-environment is a defect to fix, never a label (RT-161/162). A RED whose log
-shows a known defect of that environment (`REPLICA_DEFECTS`: waf refused in a
-test's copy, the image's pymavlink rejecting the mavlink XML, terrain that never
-finishes loading) is INFRA, whatever the control and stock runs show, so D3
-fails until it is fixed. It exits 0 only when both pass, 1 when either fails,
-and 2 when it cannot classify: an unreadable run or a `--det` with no rows, a
-stock universe that is empty or holds a name that is not a full Plane or
-QuadPlane test, a directory given twice, a control run not at 331c156c7c or a
-stock run not at 74c45fc973 (each run's `run.json` `commit`), or a control or
-stock run on another image than `--det`'s. A log with no failure message matches
-no other. `classify.py signatures DIR` lists each RED's failure signature.
+INFRA, INTENTIONAL, UNEXPLAINED (no usable comparison), LAYER-DEFECT,
+UNEXPLAINED, TEST-DEFECT, FORK-DEFECT; then, for a stock test, UNEXPLAINED,
+FORK-BEHAVIOR, STOCK-ALSO-FAILS or UNEXPLAINED; otherwise FORK-ONLY-FAILS. The
+script's docstring defines each. D2 fails on any LAYER-DEFECT; D3 on any
+DET-UNSTABLE, INFRA or UNEXPLAINED. There is no ENV class: the replica is where
+verdicts come from (RT-166), so a RED caused by its environment is a defect to
+fix, never a label (RT-161/162). A RED whose log shows a known defect of that
+environment (`REPLICA_DEFECTS`: waf refused in a test's copy, the image's
+pymavlink rejecting the mavlink XML, terrain that never finishes loading) is
+INFRA, whatever the control and stock runs show, so D3 fails until it is fixed.
+A deterministic RED of a test in `NO_CREDIT` is UNEXPLAINED, so D3 fails,
+whatever the control and stock runs show; a GREEN of it is unaffected. Its only
+entry is Plane.Replay: the free-running control and stock panic at
+`--speedup 100` ('Failed to log replay block') on this host, so no comparison is
+usable. It exits 0 only when both pass, 1 when either fails, and 2 when it
+cannot classify: an unreadable run or a `--det` with no rows, a stock universe
+that is empty or holds a name that is not a full Plane or QuadPlane test, a
+directory given twice, a control run not at 331c156c7c or a stock run not at
+74c45fc973 (each run's `run.json` `commit`), or a control or stock run on
+another image than `--det`'s. A log with no failure message matches no other.
+`classify.py signatures DIR` lists each RED's failure signature.
 
 D2's control is the free-running base: the local branch
 `fcpm/detfix-base-freerun` at 331c156c7c (51a967c59b with the old layer's

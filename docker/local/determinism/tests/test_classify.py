@@ -131,6 +131,28 @@ class ClassifyTest(unittest.TestCase):
                     self.assertEqual(r.cls, "INFRA")
                     self.assertEqual(classify.d2_d3([r]), (True, False))
 
+    def test_no_credit(self):
+        # Q1, the Replay operating rule: Replay's free-running control and stock runs panic at --speedup 100 on this
+        # host, so no comparison is usable. A deterministic Replay RED is UNEXPLAINED, and D3 fails, whatever the
+        # control and stock runs did: never STOCK-ALSO-FAILS, FORK-BEHAVIOR or any class that rests on them
+        for name, kwargs in (("control and stock fail the same way", {"stock": FF, "universe": True}),
+                             ("a control run passes", {"ctrl": [("SUCCESS", ""), ("FAILURE", F)]}),
+                             ("stock passes", {"stock": [("SUCCESS", "")] * 2, "universe": True}),
+                             ("not in the stock universe", {})):
+            with self.subTest(name):
+                r = self.classify_one(test="test.Plane.Replay", **kwargs)
+                self.assertEqual(r.cls, "UNEXPLAINED")
+                self.assertEqual(r.why, "no comparison credit: " + classify.NO_CREDIT["Plane.Replay"])
+                self.assertEqual(classify.d2_d3([r]), (True, False))
+
+    def test_no_credit_green(self):
+        # a deterministic GREEN of a NO_CREDIT test is no RED: it gets no row, as before
+        root = tempfile.mkdtemp(dir=self.tmp)
+        rows = [("test.Plane.Replay", "SUCCESS", ""), (X, "FAILURE", F)]
+        det, rerun = self.run_dir(root, "det", rows), self.run_dir(root, "rerun", rows)
+        ctrl = [self.run_dir(root, f"ctrl{n}", [(X, "FAILURE", F)], commit=CTRL) for n in range(2)]
+        self.assertEqual([r.test for r in classify.classify(det, rerun, ctrl, [], UNIVERSE)], [X])
+
     def test_terrain_progress_is_no_defect(self):
         # I1: TerrainRally prints "Terrain pending=<n>" for every terrain report, the last one 0, then "Got required
         # terrain". A RED that got past terrain loading is classified by the normal rules, so D2 sees a layer defect

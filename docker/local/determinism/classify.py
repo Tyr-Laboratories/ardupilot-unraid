@@ -25,6 +25,8 @@ Classes, the first that applies:
   INFRA             ERROR (or LOST) in --det, or its log shows a known
                     defect of the replica's own environment (REPLICA_DEFECTS)
   INTENTIONAL       a standing intentional failure (RT-109)
+  UNEXPLAINED       a test whose control and stock runs give no usable
+                    comparison (NO_CREDIT)
   LAYER-DEFECT      a control run passes it: it passes free-running at the base
   UNEXPLAINED       fewer than 2 control results
   TEST-DEFECT       a fork-owned test whose check is wrong (KNOWN)
@@ -93,6 +95,15 @@ REPLICA_DEFECTS = [
     ("terrain never finishes loading on the replica",
      r"Did not get correct required terrain"),
 ]
+
+# <Family>.<Test>: why its control and stock runs give no usable comparison
+# (Q1). A deterministic RED of such a test is UNEXPLAINED, so D3 fails,
+# whatever the control and stock runs show: it never gets a class that rests
+# on them. Its GREEN is no RED, so this never touches it.
+NO_CREDIT = {
+    "Plane.Replay": "the free-running control and stock panic at --speedup 100 ('Failed to log replay block') "
+                    "on this host, so no comparison is usable",
+}
 
 CTRL = "331c156c7c5a26aa52507e91ec34b019ac169999"     # the control runs' commit (I5)
 STOCK = "74c45fc973e12f10e8c74ca0111c9965d91e7efa"    # the stock runs' commit
@@ -199,6 +210,9 @@ def _class(test, state, log, sig, repeat, no_repeat, ctrl, stock, in_universe):
         return "INFRA", f"a replica defect: {defect}"
     if test in INTENTIONAL:
         return "INTENTIONAL", "standing intentional failure (RT-109)"
+    no_credit = NO_CREDIT.get(proof.family_name(test))
+    if no_credit:
+        return "UNEXPLAINED", f"no comparison credit: {no_credit}"
     states = "/".join(s for s, _ in ctrl)
     if any(s == "SUCCESS" for s, _ in ctrl):
         why = f"passes free-running at the base (control {states})"
