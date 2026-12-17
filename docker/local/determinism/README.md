@@ -148,6 +148,74 @@ Exit status: 0 ok; 1 for a non-SUCCESS test, an update line ending `FAILED`, a
 missing `test.log`, a service that is not ready, or any other failure; 2 for a
 usage error.
 
+## flight-identity.sh
+
+```sh
+docker run --rm --entrypoint /bin/bash -v "$MAIN:/host/extpos:ro" -v "$DET:/det:ro" \
+    ap-build-local:latest /det/flight-identity.sh <base-sha> <head-sha>
+```
+
+The flight-build identity check (T26; B11, G11): the determinism work must not
+change what flies. It builds CubeOrangePlus `arduplane` from `<base-sha>` twice,
+as `control-a` in `/w/a/ardupilot` and `control-b` in
+`/w/b/deeper/path/ardupilot`, and once from `<head-sha>`, as `head` in
+`/w/c/ardupilot`. Both SHAs are full 40-hex SHAs. It holds when:
+
+- `build/CubeOrangePlus/bin/arduplane.bin` is byte-identical in all three;
+- `arduplane.apj` is byte-identical between the two base builds, and head's
+  JSON equals `control-a`'s once `git_identity` is removed from both;
+- each build's `git_identity` equals its own `git rev-parse --short=8 HEAD`
+  (`chibios.py` takes it from git; no environment variable overrides it).
+
+It runs in its own throwaway container, not devbox, because it starts as root:
+it downloads the aarch64 `gcc-arm-none-eabi-10-2020-q4-major` toolchain from
+`firmware.ardupilot.org` (so the container needs the network), requires its
+sha256 and `10.2.1 20201103 (release)`, and installs it in `/opt`. It then
+builds and compares as `ardupilot`, whose global gitconfig resolves the fork's
+mavlink and DSDL submodule URLs into the checkout mounted read-only at
+`/host/extpos`; root's git refuses these clones. Each build is a
+`git clone --shared` of `/host/extpos` checked out at the SHA, `submodules.sh`
+against `/host/extpos/.git`,
+`./waf configure --board CubeOrangePlus --no-submodule-update`, and
+`./waf plane` with `GIT_VERSION=00000000`,
+`GIT_VERSION_EXTENDED=0000000000000000`, `GIT_VERSION_INT=0`,
+`AP_BUILD_ROOT=/build` and ccache disabled. Never add `--consistent-builds`:
+it changes the flags and squashes `__AP_LINE__`.
+
+Stdout holds only results; download, git and build output goes to stderr. It
+prints `<label> <bin sha256> <apj sha256>` for `control-a`, `control-b` and
+`head`, then `IDENTICAL`, and exits 0. Otherwise it prints one line per
+difference, then `DIFFERENT`, and exits 1:
+
+- `DIFF control-a <b> arduplane.bin`, then, for that pair, each generated file
+  under `build/CubeOrangePlus/` that differs (`ap_version.h`, `hwdef.h`,
+  `hw.dat`, `ap_romfs_embedded.h`, `ldscript.ld`; `missing` if a build lacks
+  it) and `DIFF control-a <b> section <name>` for each ELF section of
+  `bin/arduplane` whose `objcopy -O binary --only-section` output differs or
+  that only one build has. That output holds loadable contents only, so the
+  debug sections, which hold the build path, never show.
+- `DIFF control-a control-b arduplane.apj`, and
+  `DIFF control-a <b> apj-key <key>` for each `.apj` key whose value differs
+  (`git_identity` left out for `head`).
+- `DIFF <label> git_identity <apj value> <rev-parse value>`.
+
+Exit 2 is a usage error (not two full SHAs, a missing mount, or not started as
+root); exit 3 is any other failure (download, checksum, toolchain, clone,
+submodules or build). A run takes a few minutes: run it in the background. To
+keep the builds for a triage, replace `--rm` with `--name flight-identity`,
+`docker cp` what you need out of the stopped container (for example
+`flight-identity:/w/c/ardupilot/build/CubeOrangePlus/bin/arduplane`), then
+`docker rm flight-identity`.
+
+The control is base against base: `51a967c59be0c79f84ffec4d3e5bd2ba8641116a`
+as both arguments prints three lines ending
+`d046078a3a3d0792e9df0a70fe503ce82a5b5fba32ab5fa4faa7fe9514b0e717 fe6fbed997ff7f9dc1682a348ee0e0e2fb7779e01053822285c598590c30768a`,
+then `IDENTICAL`. A difference there is a fault in the script or the build
+environment, not in the head. The check itself runs the base against the
+branch head and saves stdout to
+`$MAIN/.claude/fc-pm-artifacts/determinism-fix/flight-identity-<head12>.txt`,
+whose last line must be `IDENTICAL`.
+
 ## Tests (B8)
 
 On the host, with the standard library only, against a fake API on 127.0.0.1
