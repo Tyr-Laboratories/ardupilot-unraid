@@ -526,20 +526,29 @@ def _make_clean_home():
 
 def _check_clean_gitconfig():
     """Require CLEAN_GITCONFIG to be a regular file of root's, not a link,
+    that no group or other user can write and the service user can read,
     before any git the service runs: the clean environment's GIT_CONFIG_GLOBAL
     names it, and the service user's global config includes it. Git runs with
-    a missing GIT_CONFIG_GLOBAL as if it were empty, and skips a missing
-    include, so without this check RT-150's URL rewrites could be lost without
-    a word."""
+    a missing GIT_CONFIG_GLOBAL as if it were empty, skips a missing include,
+    and in the clean environment skips a file it cannot read, so without this
+    check RT-150's URL rewrites could be lost without a word; a file its group
+    or others can write could lose them too. The service user reads root's
+    file through its "other" read bit, which is required."""
     try:
         found = os.lstat(CLEAN_GITCONFIG)
-        why = None if stat.S_ISREG(found.st_mode) and found.st_uid == 0 else \
-            f"{stat.filemode(found.st_mode)}, uid {found.st_uid}"
+        mode = stat.filemode(found.st_mode)
+        if not stat.S_ISREG(found.st_mode) or found.st_uid != 0:
+            why = f"is not a regular file of root's: {mode}, uid {found.st_uid}"
+        elif found.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            why = f"is writable by its group or others: {mode}"
+        elif not found.st_mode & stat.S_IROTH or not os.access(CLEAN_GITCONFIG, os.R_OK):
+            why = f"is not readable by the service user: {mode}"
+        else:
+            why = None
     except OSError as e:
-        why = str(e)
+        why = f"cannot be read: {e}"
     if why is not None:
-        raise UncleanEnvironment(f"{CLEAN_GITCONFIG}, the git config with RT-150's URL rewrites, is not a regular "
-                                 f"file of root's: {why}")
+        raise UncleanEnvironment(f"{CLEAN_GITCONFIG}, the git config with RT-150's URL rewrites, {why}")
 
 
 def _spawn_env(keep_env: str | None) -> dict[str, str] | None:

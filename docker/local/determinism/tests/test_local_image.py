@@ -52,7 +52,8 @@ class LocalImageTest(unittest.TestCase):
                     proc = subprocess.run(["sh", check, path], capture_output=True, text=True)
                     self.assertEqual((proc.returncode, proc.stdout), (1, ""))
                     self.assertEqual(proc.stderr, f"[entrypoint] refusing to start: {path}, the git config with "
-                                                  f"RT-150's URL rewrites, is not a regular file of root's\n")
+                                                  f"RT-150's URL rewrites, is not a regular file of root's, readable "
+                                                  f"by all and writable by root alone\n")
             proc = subprocess.run(["sh", check, ROOT_FILE], capture_output=True, text=True)
             self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, "", ""))
         entrypoint = read(os.path.join(LOCAL, "entrypoint.sh"))
@@ -62,6 +63,22 @@ class LocalImageTest(unittest.TestCase):
         self.assertEqual(commands[:2], ["set -e", run.strip()])
         self.assertLess(1, next(n for n, line in enumerate(commands) if re.search(r"\bgit\b", line)))
         self.assertIn("COPY docker/local/gitconfig-check.sh /usr/local/sbin/\n", read(os.path.join(LOCAL, "Dockerfile")))
+
+    def test_gitconfig_check_mode(self):
+        # WP8 hostile fix, follow-up 2: gitconfig-check.sh also requires a file that root alone can write and the
+        # service user can read: at mode 0600, 0640, 0664 or 0666 it refuses, at 0644 it passes. The files are the
+        # test's own, so their owner is given as the check's optional second argument (root, 0, by default)
+        check = os.path.join(LOCAL, "gitconfig-check.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            for mode, rc in ((0o600, 1), (0o640, 1), (0o664, 1), (0o666, 1), (0o644, 0)):
+                with self.subTest(mode=oct(mode)):
+                    path = os.path.join(tmp, f"gitconfig-{mode:o}")
+                    open(path, "w").close()
+                    os.chmod(path, mode)
+                    proc = subprocess.run(["sh", check, path, str(os.getuid())], capture_output=True, text=True)
+                    self.assertEqual((proc.returncode, proc.stdout, proc.stderr.count("\n")), (rc, "", rc))
+            proc = subprocess.run(["sh", check, os.path.join(tmp, "gitconfig-644")], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 1)        # not root's
 
     def test_service_has_no_user_site(self):
         # WP8 hostile fix, follow-up: the service runs with PYTHONNOUSERSITE=1, so neither its own Python nor a

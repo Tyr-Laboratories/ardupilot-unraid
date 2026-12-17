@@ -41,8 +41,9 @@ service's own environment. So no file in the service user's home, such as a
 reach a build. Git there reads the RT-150 mappings from the image's
 `/etc/ardupilot/gitconfig`, which the service user's global config includes
 too. Nothing starts in the clean environment, and no git runs on the shared
-repo, unless that file is a regular file of root's, not a link: git would run
-as if a missing one were empty, or skip it as a missing include, and lose the
+repo, unless that file is a regular file of root's, not a link, that only root
+can write and the service user can read: git would run as if a missing one
+were empty, or skip it as a missing include or an unreadable file, and lose the
 mappings without a word. Such a refusal, like a clean home that is not empty,
 is an infrastructure ERROR, and the entrypoint (`gitconfig-check.sh`) refuses
 to start the container the same way, before any git. When the service starts,

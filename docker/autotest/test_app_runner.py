@@ -925,6 +925,27 @@ class TestRunner(unittest.TestCase):
         self.assertIn(f"\nUnexpected error: {tmp / 'missing'}, the git config with RT-150's URL rewrites", test["log"])
         self.assertEqual(app._build_failures, {})
 
+    def test_gitconfig_mode(self):
+        '''the git config with RT-150's URL rewrites must also be writable by
+        root alone and readable by the service user: root's file at mode 0600,
+        0640, 0664 or 0666 is refused, and at 0644 accepted. Git in the clean
+        environment skips a file it cannot read without a word, and a file its
+        group or others can write could lose its rewrites. The file's lstat is
+        made up: root's regular file, at each mode (WP8 hostile fix, follow-up
+        2).'''
+        self.set_app("CLEAN_GITCONFIG", ROOT_EMPTY_GITCONFIG)
+        real = os.lstat(ROOT_EMPTY_GITCONFIG)
+        prefix = "^" + re.escape(f"{ROOT_EMPTY_GITCONFIG}, the git config with RT-150's URL rewrites")
+        for mode, refused in ((0o600, True), (0o640, True), (0o664, True), (0o666, True), (0o644, False)):
+            with self.subTest(mode=oct(mode)):
+                found = os.stat_result((stat.S_IFREG | mode, *real[1:4], 0, 0, *real[6:10]))
+                with mock.patch.object(app.os, "lstat", lambda path, found=found: found):
+                    if refused:
+                        with self.assertRaisesRegex(Exception, prefix):
+                            app._check_clean_gitconfig()
+                    else:
+                        app._check_clean_gitconfig()
+
     def test_shared_repo_git_needs_root_gitconfig(self):
         '''git on the shared repo keeps the service's environment, and gets
         RT-150's URL rewrites only through its global config's include of the
