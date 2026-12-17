@@ -502,6 +502,12 @@ def _clean_env() -> dict[str, str]:
     }
 
 
+class UncleanEnvironment(Exception):
+    """The clean environment is not what _clean_env needs, so nothing starts
+    in it: an infrastructure error. Not a RuntimeError, which the caller of
+    get_or_create_build_template reports as a build failure."""
+
+
 def _make_clean_home():
     """Make CLEAN_HOME if it is missing, require an empty directory (not a
     link) of the service's own, and leave it read-only (mode 0500), so that
@@ -510,20 +516,38 @@ def _make_clean_home():
     CLEAN_HOME.mkdir(mode=0o500, parents=True, exist_ok=True)
     found = CLEAN_HOME.lstat()
     if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.getuid():
-        raise RuntimeError(f"{CLEAN_HOME}, the HOME of the repository's code, is not a directory of the service's own")
+        raise UncleanEnvironment(f"{CLEAN_HOME}, the HOME of the repository's code, is not a directory of the "
+                                 f"service's own")
     CLEAN_HOME.chmod(0o500)
     names = sorted(os.listdir(CLEAN_HOME))
     if names:
-        raise RuntimeError(f"{CLEAN_HOME}, the HOME of the repository's code, is not empty: {', '.join(names)}")
+        raise UncleanEnvironment(f"{CLEAN_HOME}, the HOME of the repository's code, is not empty: {', '.join(names)}")
+
+
+def _check_clean_gitconfig():
+    """Require CLEAN_GITCONFIG to be a regular file of root's, not a link.
+    Git runs with a missing GIT_CONFIG_GLOBAL as if it were empty, so without
+    this check RT-150's URL rewrites could be lost without a word."""
+    try:
+        found = os.lstat(CLEAN_GITCONFIG)
+        why = None if stat.S_ISREG(found.st_mode) and found.st_uid == 0 else \
+            f"{stat.filemode(found.st_mode)}, uid {found.st_uid}"
+    except OSError as e:
+        why = str(e)
+    if why is not None:
+        raise UncleanEnvironment(f"{CLEAN_GITCONFIG}, the clean environment's git config (RT-150's URL rewrites), "
+                                 f"is not a regular file of root's: {why}")
 
 
 def _spawn_env(keep_env: str | None) -> dict[str, str] | None:
-    """The environment of a process the service starts: _clean_env(), with
-    its HOME made (or found) empty first, unless keep_env says why the process
-    keeps the service's own (None: inherited)."""
+    """The environment of a process the service starts: _clean_env(), once
+    its HOME is made (or found) empty and its git config is root's file,
+    unless keep_env says why the process keeps the service's own (None:
+    inherited)."""
     if keep_env:
         return None
     _make_clean_home()
+    _check_clean_gitconfig()
     return _clean_env()
 
 

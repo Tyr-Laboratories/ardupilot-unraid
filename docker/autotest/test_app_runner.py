@@ -20,6 +20,7 @@ import ctypes
 import errno
 import json
 import os
+import re
 import shutil
 import signal
 import stat
@@ -118,6 +119,10 @@ OVERLONG_LINE = 'sys.stdout.write("x" * 70000 + "\\n")\nsys.stdout.flush()\ntime
 # the service, HOME (its clean home) aside (WP8 hostile fix)
 CLEAN_ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "PYTHONNOUSERSITE": "1",
              "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "GIT_CONFIG_GLOBAL": "/etc/ardupilot/gitconfig"}
+# A regular file of root's in the image whose lines are all comments, so git
+# reads it as an empty config: the clean environment's git config in the tests
+# that start processes in it (it refuses anything but a regular file of root's)
+ROOT_EMPTY_GITCONFIG = "/usr/share/git-core/templates/info/exclude"
 # Stands in for waf at a commit: records the environment it runs in, then
 # imports dronecan, as DroneCAN's DSDL compiler does in a build. dronecan
 # imports pymavlink, whose mavexpression loads $HOME/.pymavlink/mavextra.py.
@@ -719,6 +724,18 @@ class TestRunner(unittest.TestCase):
         self.assertEqual(sorted(app.build_cache), ["1111111111111111"])
         self.assertEqual(os.listdir(tmp / "build_templates"), ["bld-1111111111111111-plane"])
 
+    def use_clean_environment(self, tmp):
+        '''until the test ends, the clean environment's home is in tmp, and
+        its git config is ROOT_EMPTY_GITCONFIG'''
+        self.set_app("CLEAN_HOME", tmp / "clean-home")
+        self.set_app("CLEAN_GITCONFIG", ROOT_EMPTY_GITCONFIG)
+
+    @staticmethod
+    def clean_env(tmp):
+        '''the whole environment of a process started in the clean
+        environment that use_clean_environment(tmp) sets up'''
+        return dict(CLEAN_ENV, HOME=str(tmp / "clean-home"), GIT_CONFIG_GLOBAL=ROOT_EMPTY_GITCONFIG)
+
     def service_environment(self, tmp):
         '''the service's environment as on the hostile replica: its user's
         home holds a planted ~/.pymavlink/mavextra.py, and variables point
@@ -792,9 +809,10 @@ class TestRunner(unittest.TestCase):
         repo, commit = self.commit_repo(tmp, records)
         marker, variables = self.service_environment(tmp)
         for name, value in (("ARDUPILOT_DIR", repo), ("TEMPLATES_DIR", tmp / "templates"),
-                            ("BUILD_TEMPLATES_DIR", tmp / "build_templates"), ("CLEAN_HOME", tmp / "clean-home"),
-                            ("template_cache", {}), ("build_cache", {}), ("_build_failures", {})):
+                            ("BUILD_TEMPLATES_DIR", tmp / "build_templates"), ("template_cache", {}),
+                            ("build_cache", {}), ("_build_failures", {})):
             self.set_app(name, value)
+        self.use_clean_environment(tmp)
         started = self.record_started()
 
         async def build():
@@ -824,8 +842,8 @@ class TestRunner(unittest.TestCase):
                 self.assertEqual((environ.get("HOME"), environ.get("PYTHONNOUSERSITE")), (home, "1"))
                 self.assertEqual(sorted(set(environ) & set(variables) - {"HOME"}), [])
         for process in ("configure", "build"):
-            self.assertEqual(processes[process], dict(CLEAN_ENV, HOME=home))
-        self.assertEqual([cmd for cmd, env in started if env != dict(CLEAN_ENV, HOME=home)], [])
+            self.assertEqual(processes[process], self.clean_env(tmp))
+        self.assertEqual([cmd for cmd, env in started if env != self.clean_env(tmp)], [])
         self.assertIn(["python3", "-m", "compileall", "-q", "-j", "4", "Tools/autotest", "libraries/AP_HAL_SITL"],
                       [cmd for cmd, env in started])
         mode = os.lstat(home)
@@ -839,14 +857,64 @@ class TestRunner(unittest.TestCase):
         omission (WP8 hostile fix, round 1)'''
         tmp = self.tmpdir()
         marker, variables = self.service_environment(tmp)
-        self.set_app("CLEAN_HOME", tmp / "clean-home")
+        self.use_clean_environment(tmp)
         show = ["python3", "-c", "import json, os; print(json.dumps(dict(os.environ)))"]
         rc, out = asyncio.run(app.run_cmd(show))
-        self.assertEqual((rc, json.loads(out)), (0, dict(CLEAN_ENV, HOME=str(tmp / "clean-home"))))
+        self.assertEqual((rc, json.loads(out)), (0, self.clean_env(tmp)))
         for reason in (app.SHARED_REPO_GIT, app.SUDO_MOUNT):
             with self.subTest(keep_env=reason):
                 rc, out = asyncio.run(app.run_cmd(show, keep_env=reason))
                 self.assertEqual((rc, {name: json.loads(out).get(name) for name in variables}), (0, variables))
+
+    def test_clean_spawn_needs_root_gitconfig(self):
+        '''nothing starts in the clean environment unless its git config,
+        with RT-150's URL rewrites, is a regular file of root's and not a link:
+        git runs with a missing GIT_CONFIG_GLOBAL as if it were empty, so RT-150
+        would degrade without a word. Missing, the service user's, a link to
+        root's file, or a directory of root's, it is refused before anything
+        starts, as is a clean home with a file in it. A test whose build is
+        refused so is an infrastructure ERROR, not a build FAILURE, and no
+        build failure is recorded (WP8 hostile fix, round 1).'''
+        self.assertEqual(app.CLEAN_GITCONFIG, CLEAN_ENV["GIT_CONFIG_GLOBAL"])
+        tmp = self.tmpdir()
+        self.use_clean_environment(tmp)
+        mine, link = tmp / "gitconfig", tmp / "link"
+        mine.write_text("")
+        link.symlink_to(ROOT_EMPTY_GITCONFIG)
+        started = self.record_started()
+        for name, path in (("missing", tmp / "missing"), ("the service user's", mine), ("a link to root's", link),
+                           ("a directory of root's", Path("/etc"))):
+            with self.subTest(gitconfig=name):
+                self.set_app("CLEAN_GITCONFIG", str(path))
+                with self.assertRaisesRegex(Exception, "^" + re.escape(f"{path}, the clean environment's git config")):
+                    asyncio.run(app.run_cmd(["true"]))
+        self.set_app("CLEAN_GITCONFIG", ROOT_EMPTY_GITCONFIG)
+        self.assertEqual(asyncio.run(app.run_cmd(["true"])), (0, ""))
+        home = tmp / "clean-home"
+        home.chmod(0o700)
+        (home / ".pymavlink").mkdir()
+        with self.assertRaisesRegex(Exception, "^" + re.escape(f"{home}, the HOME of the repository's code, is not empty")):
+            asyncio.run(app.run_cmd(["true"]))
+        home.chmod(0o700)
+        (home / ".pymavlink").rmdir()
+        self.assertEqual(started, [(["true"], self.clean_env(tmp))])
+        # a test whose build template is to be made: the build's first step is refused
+        self.set_app("CLEAN_GITCONFIG", str(tmp / "missing"))
+        build = app.get_or_create_build_template
+
+        async def copy(*args):
+            raise AssertionError("the test got a copy")
+        self.stub_service(tmp, tmp / "unused", copy)
+        for name, value in (("get_or_create_build_template", build), ("BUILD_TEMPLATES_DIR", tmp / "build_templates"),
+                            ("build_cache", {}), ("_build_failures", {})):
+            self.set_app(name, value)
+        self.record("plane-1")
+        with self.assertLogs(app.logger, "ERROR"):
+            self.run_tests("plane-1")
+        test = app.tests["plane-1"]
+        self.assertEqual(test["state"], "ERROR")
+        self.assertIn(f"\nUnexpected error: {tmp / 'missing'}, the clean environment's git config", test["log"])
+        self.assertEqual(app._build_failures, {})
 
     @staticmethod
     def markers(marker):
@@ -878,14 +946,14 @@ class TestRunner(unittest.TestCase):
         repo, commit = self.commit_repo(tmp, records)
         marker, variables = self.service_environment(tmp)
         self.set_app("ARDUPILOT_DIR", repo)
-        self.set_app("CLEAN_HOME", tmp / "clean-home")
+        self.use_clean_environment(tmp)
         started = self.record_started()
 
         async def listing():
             return (await app._get_subtests("Plane"), await app.list_test_vehicles(), await app.list_test_suites())
         self.assertEqual(asyncio.run(listing()), (["Fake"], {"vehicles": ["Plane"]}, {"suites": ["test.Plane"]}))
         self.assertEqual(self.markers(marker), "")
-        self.assertEqual([env for cmd, env in started], [dict(CLEAN_ENV, HOME=str(tmp / "clean-home"))] * 3)
+        self.assertEqual([env for cmd, env in started], [self.clean_env(tmp)] * 3)
 
 
 if __name__ == "__main__":
