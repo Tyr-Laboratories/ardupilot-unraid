@@ -21,6 +21,11 @@ F = 'FAILED: "X (d)": NotAchievedException(\'Did not get X after 10 sim-seconds\
 F12 = F.replace("10 sim-seconds", "12 sim-seconds")
 OTHER = 'FAILED: "X (d)": NotAchievedException(\'Mode is FBWA, not MANUAL\') (see /p)'
 FF = [("FAILURE", F), ("FAILURE", F)]
+# TerrainRally's terrain progress lines, its terrain failure, and a later failure (arduplane.py, 9830743fcd :7003-7018)
+TERRAIN_PENDING = "AT-0021.4: Waiting for terrain data\nAT-0021.5: Terrain pending=3\n"
+TERRAIN_FAILED = ('AT-0081.5: FAILED: "TerrainRally (d)": '
+                  "NotAchievedException('Did not get correct required terrain') (see /p)")
+HIT = 'AT-0120.2: FAILED: "TerrainRally (d)": NotAchievedException(\'hit ground\') (see /p)'
 BIN = {"00000001.BIN": b"x"}    # every det and rerun test has this one BIN, so a pair compares SAME (NOBIN ruling)
 CTRL = "331c156c7c5a26aa52507e91ec34b019ac169999"
 STOCK = "74c45fc973e12f10e8c74ca0111c9965d91e7efa"
@@ -83,9 +88,10 @@ class ClassifyTest(unittest.TestCase):
             ("known", {"test": "test.Plane.ExtPosIntermittentData"}, "TEST-DEFECT"),
             ("ASPB", {"det": ("FAILURE", F + "\nUndocumented message: ASPB"), "stock": [("SUCCESS", ""), ("SUCCESS", "")],
                       "universe": True}, "FORK-DEFECT"),
-            # the replica's terrain data is ours to fix (RT-161/162): never ENV
-            ("terrain", {"det": ("FAILURE", "Terrain pending=12\n" + F),
-                         "stock": [("FAILURE", "Terrain pending=3\n" + F12)] * 2, "universe": True}, "INFRA"),
+            # terrain progress lines are not the terrain failure (I1): the normal rules apply
+            ("terrain progress", {"det": ("FAILURE", "Terrain pending=12\n" + F),
+                                  "stock": [("FAILURE", "Terrain pending=3\n" + F12)] * 2, "universe": True},
+             "STOCK-ALSO-FAILS"),
             ("one control run missing", {"ctrl": [("FAILURE", F), None]}, "UNEXPLAINED"),
             # NOBIN ruling (Task 31): no BIN in either run is no evidence that the RED repeats
             ("no BIN in either run", {"bins": {}}, "DET-UNSTABLE"),
@@ -112,10 +118,10 @@ class ClassifyTest(unittest.TestCase):
         # waf refusal WP8a fixed, the image's pinned pymavlink rejecting the mavlink XML, terrain that never
         # finishes loading) is INFRA, which fails D3, never ENV or STOCK-ALSO-FAILS: not even when every stock run
         # fails the same way, as stock runs on the same replica would
-        for defect, line in (("waf refusal", 'The project was not configured: run "waf configure" first!'),
-                             ("pymavlink XML", "Element 'superseded': This element is not expected"),
-                             ("terrain", "Terrain pending=12")):
-            red = line + "\n" + F
+        for defect, red in (("waf refusal", 'The project was not configured: run "waf configure" first!\n' + F),
+                            ("pymavlink XML", "Element 'superseded': This element is not expected\n" + F),
+                            ("terrain, as logged", TERRAIN_PENDING + TERRAIN_FAILED),
+                            ("terrain, its FAILED line alone", TERRAIN_FAILED)):
             for name, kwargs in (("stock fails the same way", {"stock": [("FAILURE", red)] * 2, "universe": True}),
                                  ("stock passes", {"stock": [("SUCCESS", "")] * 2, "universe": True}),
                                  ("a control run passes", {"ctrl": [("SUCCESS", ""), ("FAILURE", red)]}),
@@ -124,6 +130,19 @@ class ClassifyTest(unittest.TestCase):
                     r = self.classify_one(det=("FAILURE", red), **kwargs)
                     self.assertEqual(r.cls, "INFRA")
                     self.assertEqual(classify.d2_d3([r]), (True, False))
+
+    def test_terrain_progress_is_no_defect(self):
+        # I1: TerrainRally prints "Terrain pending=<n>" for every terrain report, the last one 0, then "Got required
+        # terrain". A RED that got past terrain loading is classified by the normal rules, so D2 sees a layer defect
+        # in it
+        red = TERRAIN_PENDING + "AT-0083.1: Terrain pending=0\nAT-0083.1: Got required terrain\n" + HIT
+        for name, kwargs, cls in (("a control run passes", {"ctrl": [("SUCCESS", ""), ("FAILURE", red)]}, "LAYER-DEFECT"),
+                                  ("stock fails the same way", {"stock": [("FAILURE", red)] * 2, "universe": True},
+                                   "STOCK-ALSO-FAILS"),
+                                  ("stock passes", {"stock": [("SUCCESS", "")] * 2, "universe": True}, "FORK-BEHAVIOR"),
+                                  ("not a stock test", {}, "FORK-ONLY-FAILS")):
+            with self.subTest(name):
+                self.assertEqual(self.classify_one(test="test.Plane.TerrainRally", det=("FAILURE", red), **kwargs).cls, cls)
 
     def test_no_log(self):
         # C1: stock runs without a test.log reach the "no log" placeholder on that side, a det failure message

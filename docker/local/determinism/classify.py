@@ -88,8 +88,10 @@ REPLICA_DEFECTS = [
      r"The project was not configured"),
     ("server's installed pymavlink rejects the mavlink XML; mavgen never returns",
      r"Element 'superseded': This element is not expected"),
-    ("terrain never finishes loading on this server (stock fails identically)",
-     r"Terrain pending="),
+    # TerrainRally's failure itself: its "Terrain pending=<n>" progress lines
+    # come with every terrain report, passing runs included
+    ("terrain never finishes loading on the replica",
+     r"Did not get correct required terrain"),
 ]
 
 CTRL = "331c156c7c5a26aa52507e91ec34b019ac169999"     # the control runs' commit (I5)
