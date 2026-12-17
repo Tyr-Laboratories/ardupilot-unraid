@@ -971,9 +971,10 @@ class TestRunner(unittest.TestCase):
                         app._check_clean_gitconfig()
 
     def test_shared_repo_git_needs_root_gitconfig(self):
-        '''git on the shared repo keeps the service's environment, and gets
-        RT-150's URL rewrites only through its global config's include of the
-        same root file; git skips a missing include without a word. So it
+        '''git on the shared repo keeps the service's environment, and reads
+        RT-150's URL rewrites from the same root file as its system config
+        (GIT_CONFIG_SYSTEM), and through its global config's include; git runs
+        as if a missing system config, or a missing include, were empty. So it
         starts only on the clean environment's check: a missing git config,
         the service user's, or a link to root's file is refused before
         anything starts, and root's file is accepted. sudo mount and umount

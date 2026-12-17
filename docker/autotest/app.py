@@ -533,12 +533,14 @@ def _make_clean_home():
 def _check_clean_gitconfig():
     """Require CLEAN_GITCONFIG to be a regular file of root's, not a link,
     that no group or other user can write and the service user can read,
-    before any git the service runs: the clean environment's GIT_CONFIG_GLOBAL
-    names it, and the service user's global config includes it. Git runs with
-    a missing GIT_CONFIG_GLOBAL as if it were empty, skips a missing include,
-    and in the clean environment skips a file it cannot read, so without this
-    check RT-150's URL rewrites could be lost without a word; a file its group
-    or others can write could lose them too. The service user reads root's
+    before any git the service runs. Git reads the file three ways: the
+    clean environment names it as GIT_CONFIG_GLOBAL; git on the shared repo
+    reads it as its system config, GIT_CONFIG_SYSTEM, as the entrypoint's git
+    does; and the service user's global config includes it. Git runs as if a
+    missing file were empty, however it is named, and skips a file it cannot
+    read as GIT_CONFIG_GLOBAL, so without this check RT-150's URL rewrites
+    could be lost without a word; a file its group or others can write could
+    lose them too. The service user reads root's
     file through its "other" read bit, which is required. The directory that
     holds the file must be root's too, and writable by root alone, or the
     file could be replaced between this check and git's read."""

@@ -257,8 +257,14 @@ whose last line must be `IDENTICAL`.
 
 ## Tests (B8)
 
-On the host, with the standard library only, against a fake API on 127.0.0.1
-and a fake `docker` (they never touch the replica):
+On the host, with the standard library only. Most run against a fake API on
+127.0.0.1 and a fake `docker`. Four image tests in `tests/test_local_image.py`
+need the real docker and `ap-build-local:latest`: they run in throwaway
+containers (`--pull never`, no network, a timeout) as the image runs its
+entrypoint, its checks or its git. They are
+`test_entrypoint_git_rewrites_nested_submodules`, `test_checks_agree_in_image`,
+`test_entrypoint_path` and `test_in_image_never_pulls`. No test touches the
+replicas or their volumes:
 
 ```sh
 python3 -m unittest discover -s docker/local/determinism/tests -t docker/local/determinism
