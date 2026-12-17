@@ -388,6 +388,9 @@ def _received(sock: socket.socket) -> tuple[str, int | None]:
         msg, fds, _, _ = socket.recv_fds(sock, 4096, 1)
     except OSError:
         return "", None
+    for fd in fds:
+        # received descriptors are inheritable; no child of the service may hold the test's namespace (H1)
+        os.set_inheritable(fd, False)
     return msg.decode(errors="replace"), (fds[0] if fds else None)
 
 

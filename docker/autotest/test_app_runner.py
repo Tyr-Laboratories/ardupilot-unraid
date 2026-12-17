@@ -294,6 +294,29 @@ class TestRunner(unittest.TestCase):
         self.assertEqual(test["state"], "SUCCESS")
         self.assert_killed_before_slot_returned(pids, kills, slots)
 
+    def test_held_namespace_not_inherited(self):
+        '''the service's descriptor of a test's mount namespace is not
+        inheritable, so no child the service starts can hold it (H1)'''
+        tmp = self.tmpdir()
+        wt = tmp / "worktrees" / "plane-1"
+        (wt / "Tools" / "autotest").mkdir(parents=True)
+        (wt / "Tools" / "autotest" / "autotest.py").write_text("")
+        template = tmp / "build_templates" / "bld-0-plane"
+        template.mkdir(parents=True)
+
+        async def copy(*args):
+            return wt
+        self.stub_service(tmp, template, copy)
+        self.record("plane-1")
+        inheritable = []
+
+        def kill(tid, proc, real=app._kill_test_processes):
+            inheritable.append(os.get_inheritable(app.tests[tid]["mnt_ns"]))
+            real(tid, proc)
+        self.set_app("_kill_test_processes", kill)
+        self.run_tests("plane-1")
+        self.assertEqual(inheritable, [False])
+
     @staticmethod
     def alive(pid):
         try:
