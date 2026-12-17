@@ -1,6 +1,6 @@
 # Single-machine replica of the bundled server's SITL autotest service, for a
-# developer workstation. Builds natively on Apple Silicon (linux/arm64) and on
-# x86-64.
+# developer workstation. Builds natively on Apple Silicon, linux/arm64 only,
+# with the base image and every apt and pip package pinned.
 #
 # Same OS and toolchain generation as the bundled image's base
 # (ardupilot/ardupilot-dev-chibios:v0.1.5 = Ubuntu 22.04: gcc 11.4, Python 3.10,
@@ -25,29 +25,18 @@ USER root
 RUN groupadd -g 999 ardupilot && \
     useradd -u 999 -g 999 -m ardupilot --shell /bin/bash
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        build-essential ccache g++ gawk git make wget curl ca-certificates rsync \
-        python3 python3-dev python3-pip python3-setuptools python3-wheel \
-        libtool libxml2-dev libxslt1-dev pkg-config lsb-release tzdata \
-        procps psmisc xterm sudo openssh-client supervisor gosu \
+# Pinned (determinism/README.md, "Image pins"): every apt package as
+# pkg=version, then every pip package under /usr/local, then the manifest whose
+# sha256 is part of the image identity.
+COPY docker/local/apt-pins.txt /tmp/apt-pins.txt
+RUN apt-get update && xargs -a /tmp/apt-pins.txt apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
-RUN python3 -m pip install --no-cache-dir \
-        fastapi==0.104.1 uvicorn==0.40.0 pydantic==2.5.0 httpx \
-        pymavlink==2.4.49 MAVProxy==1.8.74 pexpect==4.9.0 ptyprocess \
-        empy==3.3.4 future lxml pyserial numpy pyparsing psutil \
-        geocoder dronecan wsproto tabulate pyyaml
+COPY docker/local/requirements.txt /tmp/requirements.txt
+RUN python3 -m pip install --no-cache-dir --no-deps -r /tmp/requirements.txt && python3 -m pip check
 
-# Dev tools for the determinism dev loop (docker/local/determinism/devbox.sh),
-# pinned: astyle, then pytest and flake8 (the fork's pre-commit rev) with
-# their dependencies.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-        astyle=3.1-2build1 \
-    && rm -rf /var/lib/apt/lists/*
-
-RUN python3 -m pip install --no-cache-dir \
-        pytest==8.3.5 flake8==7.3.0 mock==5.2.0 iniconfig==2.3.1 mccabe==0.7.0 \
-        packaging==26.4 pluggy==1.7.0 pycodestyle==2.14.0 pyflakes==3.4.0 tomli==2.5.0
+COPY docker/local/image-manifest.sh /usr/local/sbin/
+RUN mkdir -p /etc/ardupilot && sh /usr/local/sbin/image-manifest.sh > /etc/ardupilot/image-manifest.txt
 
 # SITL derives the board ID from /etc/machine-id; give the replica a fixed one.
 RUN echo 0a9b1c2d3e4f50617283940a1b2c3d4e > /etc/machine-id

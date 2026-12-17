@@ -154,3 +154,58 @@ The Python here is checked with flake8 in a throwaway replica container:
 docker run --rm --network none --entrypoint python3 -v "$DET:/det:ro" \
     ap-build-local:latest -m flake8 --max-line-length 127 /det
 ```
+
+## Image pins (B10)
+
+The replica image (`../Dockerfile`) is linux/arm64 only and pinned throughout:
+
+- the base, `ubuntu:22.04` by digest;
+- every apt package, as `pkg=version` in `../apt-pins.txt`: the reference
+  image's `dpkg-query -W`, plus `qemu-user` (`qemu-aarch64` 6.2.0, for
+  `-cpu max` runs) and its `liburing2`, installed with
+  `--no-install-recommends`;
+- every pip package under `/usr/local`, in `../requirements.txt`, installed
+  with `--no-deps` and then checked with `pip check`. pip, setuptools, wheel
+  and supervisor come from apt, so their apt pins cover them.
+
+At build time `../image-manifest.sh` writes `/etc/ardupilot/image-manifest.txt`:
+`dpkg-query -W`, `pip freeze --all`, and under `# sha256` the sha256 of
+cc1plus, as, ld, libc.so.6, libm.so.6, libstdc++.so.6 and libgcc_s.so.1. A
+run's image identity is the container's image ID together with that file's
+sha256 (H40):
+
+```sh
+docker inspect -f '{{.Image}}' ap-build-local
+docker exec ap-build-local sha256sum /etc/ardupilot/image-manifest.txt
+```
+
+To compare another image (an older ID, say) with the running one:
+
+```sh
+diff <(docker run --rm -i --entrypoint sh <image> -s < docker/local/image-manifest.sh) \
+     <(docker exec ap-build-local cat /etc/ardupilot/image-manifest.txt)
+```
+
+Re-pinning. The built image and its manifest are the reference.
+
+- The Ubuntu archive indexes only the newest version in each pocket, so an
+  exact rebuild can hit a superseded version. Fetch that exact `.deb` from
+  Launchpad's librarian,
+  `https://launchpad.net/ubuntu/+archive/primary/+files/<pkg>_<version without epoch>_<arch>.deb`,
+  into a local file repo.
+- Otherwise re-pin deliberately and run the gate (design §10). The pin files
+  come from an image that holds the new versions:
+
+  ```sh
+  docker exec ap-build-local dpkg-query -W -f='${binary:Package}=${Version}\n' \
+      | LC_ALL=C sort > docker/local/apt-pins.txt
+  docker exec ap-build-local python3 -m pip freeze --all \
+      --path /usr/local/lib/python3.10/dist-packages > docker/local/requirements.txt
+  ```
+
+- Rebuild with `docker compose ... up -d --build` while no test runs, never
+  `down -v`.
+- If a `# sha256` line changed, clear `/data/autotest-workdir/build_templates`
+  in the container while no test runs. The build cache key (`build_cache_key`
+  in `docker/autotest/app.py`) does not include the image, so the service
+  would otherwise reuse SITL builds made with the old toolchain.

@@ -1,7 +1,7 @@
 # Local replica (single developer machine)
 
-Runs the bundled server's SITL **autotest service** in Docker on one machine,
-natively on Apple Silicon (linux/arm64) or x86-64. Same API as the server, at
+Runs the bundled server's SITL **autotest service** in Docker, from a pinned
+linux/arm64-only image (Apple Silicon). Same API as the server, at
 `http://127.0.0.1:8000` (bound to the local machine only), so the `ap-build`
 CLI works with `export AP_BUILD_URL=http://127.0.0.1:8000`.
 
@@ -15,7 +15,7 @@ docker logs -f ap-build-local        # first start seeds the repo (offline)
 
 | | bundled (server) | local replica |
 |---|---|---|
-| Base image | `ardupilot/ardupilot-dev-chibios:v0.1.5` (x86-64 only) | `ubuntu:22.04` (same gcc 11.4 / Python 3.10 / glibc 2.35) |
+| Base image | `ardupilot/ardupilot-dev-chibios:v0.1.5` (x86-64 only) | `ubuntu:22.04` by digest, linux/arm64 only, every apt and pip package pinned (same gcc 11.4 / Python 3.10 / glibc 2.35) |
 | Services | Caddy, CustomBuild + Redis, admin UI, autotest, Tailscale, Cloudflare | autotest only, on port 8000 |
 | Fork access | `tyr-laboratories` over SSH with the server's deploy key | `tyr-laboratories` = the local checkout, mounted read-only at `/host/extpos` |
 | Repo seed | clone of upstream from GitHub | offline clone of the local checkout; `origin` still = upstream ArduPilot |
