@@ -66,6 +66,15 @@ def meta_of(run):
     return json.loads(read(os.path.join(run, "run.json")))
 
 
+def drop_meta(run, *keys):
+    '''Remove keys from run/run.json.'''
+    meta = meta_of(run)
+    for key in keys:
+        meta.pop(key, None)
+    with open(os.path.join(run, "run.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f)
+
+
 class FakeAwake:
     '''caffeinate's Popen, recording how it is stopped.'''
 
@@ -88,7 +97,8 @@ class FakeHost:
     markers holds each container's /tmp/hostile-plant-mavextra.* lines, and
     plants the line a test's replica run adds to the hostile replica's.
     othercpu maps a test to what run_one.sh leaves in /out: (rc or None,
-    test.log, {BIN name: bytes}, native-sitl.txt text or None).'''
+    test.log, {BIN name: bytes}, native-sitl.txt text or None,
+    wrapped-sitl.txt text or None).'''
 
     def __init__(self, results):
         self.reset(results)
@@ -193,24 +203,26 @@ class FakeHost:
             return self.done(0, self.cpu_max + "\n")
         if args == ["sha256sum", "/etc/ardupilot/image-manifest.txt"]:
             return self.done(0, f"{self.manifests[container]}  /etc/ardupilot/image-manifest.txt\n")
-        if args == ["sh", "-c", "rm -f /tmp/hostile-plant-mavextra.*"]:
+        if args == ["sh", "-c", proof.PLANT_CLEAR]:
             self.markers[container] = []
             return self.done()
-        if args == ["sh", "-c", "cat /tmp/hostile-plant-mavextra.* 2>/dev/null; exit 0"]:
+        if args == ["sh", "-c", proof.PLANT_READ]:
             return self.done(0, "".join(self.markers.get(container, []))) if self.markers_readable else self.done(1)
         if args[:2] == ["test", "-x"]:
             return self.done(0 if args[2] in self.templates else 1)
         raise AssertionError(f"unexpected docker command: {cmd}")
 
     def run_one(self, cmd):
-        '''docker run ... run_one.sh TEMPLATE TEST WRAPPER: write what the script leaves in /out.'''
+        '''docker run ... run_one.sh TEMPLATE TEST WRAPPER ...: write what the script leaves in /out.'''
         out = next(v[:-len(":/out")] for v in cmd if v.endswith(":/out"))
-        rc, log, bins, native = self.othercpu[cmd[-2]]
+        rc, log, bins, native, wrapped = self.othercpu[cmd[cmd.index("/det/run_one.sh") + 2]]
         write(os.path.join(out, "test.log"), log.encode())
         if rc is not None:
             write(os.path.join(out, "rc"), f"{rc}\n".encode())
         if native is not None:
             write(os.path.join(out, "native-sitl.txt"), native.encode())
+        if wrapped is not None:
+            write(os.path.join(out, "wrapped-sitl.txt"), wrapped.encode())
         for name, data in bins.items():
             write(os.path.join(out, "dataflash", name), data)
         return self.done()
@@ -331,6 +343,27 @@ class ProofTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "boom test.Plane.T1"):
                 proof.run_window(tests, 2, run_one, stop=stop)
             self.assertEqual(sorted(started), tests[:2], switch)
+
+    def test_plant_read(self):
+        # minor j: the read loop gives every marker line (an append-mode file can hold several), and names an
+        # empty marker file and one it cannot read; all but the service's own listing are violations
+        markers = os.path.join(self.tmp, "markers")
+        os.makedirs(markers)
+        prefix = os.path.join(markers, "hostile-plant-mavextra.")
+        for pid, text in ((11, "['-c', 'Plane']\n['x.py']\n"), (12, ""), (13, "['y.py']"), (14, "['z.py']\n"), (15, " \n")):
+            write(prefix + str(pid), text.encode())
+        os.chmod(prefix + "14", 0)
+        self.addCleanup(os.chmod, prefix + "14", 0o600)
+        script = proof.PLANT_READ.replace("/tmp/hostile-plant-mavextra.", prefix)
+        self.assertNotEqual(script, proof.PLANT_READ)
+        proc = subprocess.run(["sh", "-c", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(sorted(proc.stdout.splitlines()), sorted([
+            "['-c', 'Plane']", "['x.py']", "empty marker " + prefix + "12", "['y.py']",
+            "unreadable marker " + prefix + "14", "empty marker " + prefix + "15"]))
+        self.assertEqual(sorted(proof.plant_violations(proc.stdout.splitlines())), sorted([
+            "['x.py']", "empty marker " + prefix + "12", "['y.py']", "unreadable marker " + prefix + "14",
+            "empty marker " + prefix + "15"]))
 
     def test_verdicts_roundtrip(self):
         run = os.path.join(self.tmp, "run")
@@ -743,44 +776,71 @@ class RunTest(unittest.TestCase):
         runs = self.host.run_indices()
         self.assertEqual(self.host.calls[runs[0]][2:6], ["--api", self.api.url, "--container", HOSTILE])
         self.assertLess(self.host.index(["exec", HOSTILE, "sh", "-c", "rm -f /tmp/hostile-plant-mavextra.*"]), runs[0])
-        self.assertLess(runs[-1], self.host.index(["exec", HOSTILE, "sh", "-c",
-                                                   "cat /tmp/hostile-plant-mavextra.* 2>/dev/null; exit 0"]))
+        self.assertLess(runs[-1], self.host.index(["exec", HOSTILE, "sh", "-c", proof.PLANT_READ]))
         # a plant that a test ran makes the run exit 1 and is recorded; the rows stay verdicts
         self.host.plants = {B: "['Tools/autotest/autotest.py', 'test.QuadPlane.B']\n"}
         out = self.out("h2")
         self.assertEqual(self.run_profile("hostile", out, [A, B]), 1)
-        self.assertEqual(json.loads(read(os.path.join(out, "run.json")))["plant_violations"],
-                         ["['Tools/autotest/autotest.py', 'test.QuadPlane.B']"])
+        self.assertEqual(meta_of(out)["plant_violations"], ["['Tools/autotest/autotest.py', 'test.QuadPlane.B']"])
         self.assertEqual({t: r.state for t, r in proof.read_verdicts(out).items()}, {A: "SUCCESS", B: "SUCCESS"})
-        # a resume keeps the markers of the run it continues
+        # A1 Important 1: its --resume with nothing to run still exits 1, with no replica command
+        self.host.clear()
+        self.assertEqual(self.run_profile("hostile", out, [A, B], resume=True), 1)
+        self.assertEqual(self.host.calls, [])
+        # A1 Important 2: its delivery names the violation in the lane
+        proof.desktop(out, self.out("desk/h2"), "hostile smoke")
+        self.assertIn("plant violations: ['Tools/autotest/autotest.py', 'test.QuadPlane.B']", read(self.out("desk/README.md")))
+        # A1 Important 2: a resume merges its reading with the run's earlier ones, even after a restart emptied /tmp
         self.host.plants, self.host.results[B] = {A: "['x.py']\n"}, ("FAILURE", BUILD_ERROR, {})
         out = self.out("h3")
         self.assertEqual(self.run_profile("hostile", out, [A, B]), 1)
+        self.host.markers[HOSTILE] = []
         self.host.plants, self.host.results[B] = {}, GOOD
         self.assertEqual(self.run_profile("hostile", out, [A, B], resume=True), 1)
-        self.assertEqual(json.loads(read(os.path.join(out, "run.json")))["plant_violations"], ["['x.py']"])
+        self.assertEqual(meta_of(out)["plant_violations"], ["['x.py']"])
+        self.assertEqual(read(os.path.join(out, "plant-markers.txt")), "['x.py']\n")
+        # A1 Important 1: a run killed after its last row (no finished_utc, no plant check) has its plant check
+        # rerun by a --resume with nothing to run
+        self.host.plants = {A: "['y.py']\n"}
+        out = self.out("h5")
+        self.assertEqual(self.run_profile("hostile", out, [A]), 1)
+        drop_meta(out, "plant_violations")
+        set_meta(out, finished_utc=None)
+        os.remove(os.path.join(out, "plant-markers.txt"))
+        self.assertEqual(self.run_profile("hostile", out, [A], resume=True), 1)
+        self.assertEqual(meta_of(out)["plant_violations"], ["['y.py']"])
+        # and a finished hostile run with no plant record fails: plant_violations must be present and empty
+        drop_meta(out, "plant_violations")
+        self.assertEqual(self.run_profile("hostile", out, [A], resume=True), 1)
+        self.host.markers[HOSTILE] = []
+        set_meta(out, finished_utc=None)
+        self.assertEqual(self.run_profile("hostile", out, [A], resume=True), 1)    # the earlier reading is kept
         # markers that cannot be read fail the run (exit 1), never pass it
         self.host.markers_readable = False
         out = self.out("h4")
         self.assertEqual(self.run_profile("hostile", out, [A]), 1)
-        self.assertEqual(len(json.loads(read(os.path.join(out, "run.json")))["plant_violations"]), 1)
+        self.assertEqual(len(meta_of(out)["plant_violations"]), 1)
 
     def test_native(self):
         lines = ["qemu-aarch64 -cpu max /d/build/sitl/bin/arduplane -w", "/d/build/sitl/bin/arduplane --home x",
                  "build/sitl/bin/arduplane.real -I 3"]
         self.assertEqual(proof.native_sitl(lines), lines[1:])
+        # minor h: the watcher's positive evidence, SITL under the wrapper
+        others = ["python3 Tools/autotest/autotest.py --sitl-wrapper qemu-aarch64 -cpu max x",
+                  "/usr/bin/qemu-aarch64 -cpu max build/sitl/bin/arduplane.real"]
+        self.assertEqual([line for line in lines + others if proof.WRAPPED_SITL.match(line)], [lines[0], others[1]])
         # othercpu: the replica builds the commit (the warm-up), then each test runs in a throwaway container
         template = "/data/autotest-workdir/build_templates/bld-ead7c3970cd00df4-plane/build/sitl/bin/arduplane"
-        log = ID + "\n"
+        log, wrapped = ID + "\n", lines[0] + "\n"
         self.host.othercpu = {
-            "test.Plane.GetCapabilities": (0, log, {"00000001.BIN": b"o"}, ""),
-            "test.Plane.ThrottleFailsafe": (1, log, {"00000001.BIN": b"o"}, ""),
-            "test.Plane.ExtWindNaNFuzz": (3, log, {}, ""),
-            "test.Plane.ScriptStats": (0, log, {}, "build/sitl/bin/arduplane --home x\n"),   # SITL ran natively
-            "test.Plane.DeterministicLuaOrder": (None, log, {}, ""),                         # no exit status
-            "test.Plane.MAVFTP": (0, log, {}, None),                                         # no watcher record
-            "test.Plane.WatchdogHome": (-9, log, {}, ""),
-            "test.QuadPlane.InitialMode": (0, log, {}, ""),
+            "test.Plane.GetCapabilities": (0, log, {"00000001.BIN": b"o"}, "", wrapped),
+            "test.Plane.ThrottleFailsafe": (1, log, {"00000001.BIN": b"o"}, "", wrapped),
+            "test.Plane.ExtWindNaNFuzz": (3, log, {}, "", wrapped),
+            "test.Plane.ScriptStats": (0, log, {}, "build/sitl/bin/arduplane --home x\n", wrapped),   # SITL ran natively
+            "test.Plane.DeterministicLuaOrder": (None, log, {}, "", wrapped),                          # no exit status
+            "test.Plane.MAVFTP": (0, log, {}, None, wrapped),                                          # no watcher record
+            "test.Plane.WatchdogHome": (-9, log, {}, "", wrapped),
+            "test.QuadPlane.InitialMode": (0, log, {}, "", ""),                     # SITL never seen under the wrapper
         }
         argv = ["run", "--profile", "othercpu", "--commit", SHA, "--ref", "fcpm/x", "--out"]
         # no template after the warm-up, or a replica not running ap-build-local:latest: exit 2, no test;
@@ -807,7 +867,7 @@ class RunTest(unittest.TestCase):
             ("test.Plane.ScriptStats", "LOST", "othercpu", "othercpu-0005"),
             ("test.Plane.ThrottleFailsafe", "FAILURE", "othercpu", "othercpu-0006"),
             ("test.Plane.WatchdogHome", "ERROR", "othercpu", "othercpu-0007"),
-            ("test.QuadPlane.InitialMode", "SUCCESS", "othercpu", "othercpu-0008")])
+            ("test.QuadPlane.InitialMode", "LOST", "othercpu", "othercpu-0008")])
         self.assertEqual(read(os.path.join(out, "tests", "Plane.GetCapabilities", "dataflash", "00000001.BIN")), "o")
         meta = json.loads(read(os.path.join(out, "run.json")))
         self.assertEqual((meta["image_id"], meta["manifest_sha256"], meta["container"]), (IMG, MANIFEST, "ap-build-local"))
@@ -824,7 +884,8 @@ class RunTest(unittest.TestCase):
             "-v", os.path.join(os.path.abspath(out), "tests", "Plane.GetCapabilities") + ":/out",
             "--tmpfs", "/data/autotest-workdir/worktrees:rw,exec,size=4g,mode=1777",
             "--entrypoint", "bash", "ap-build-local:latest",
-            "/det/run_one.sh", "bld-ead7c3970cd00df4-plane", "test.Plane.GetCapabilities", "qemu-aarch64 -cpu max"])
+            "/det/run_one.sh", "bld-ead7c3970cd00df4-plane", "test.Plane.GetCapabilities", "qemu-aarch64 -cpu max",
+            r"^([^ ]*/)?arduplane(\.real)?( |$)", r"^([^ ]*/)?qemu-aarch64( [^ ]+)* ([^ ]*/)?arduplane(\.real)?( |$)"])
 
     def test_cli_run(self):
         self.host.results.update({A: GOOD, B: GOOD})

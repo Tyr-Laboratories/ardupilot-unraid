@@ -44,11 +44,14 @@ CPUs by docker update --cpus 2, removed afterwards by recreating the container
 (--cpus 0 keeps the quota). MAX_SITL_INSTANCES=19 leaves 16 usable slots.
 hostile runs 16 at a time on the hostile replica (hostile/, port 8001), which
 must run the local replica's image and manifest (H40); its pymavlink plants
-leave markers, and any not from the service's own suite listing is a
-violation (exit 1). othercpu runs SMOKE_SUBSET by default, 4 at a time, each
-test in a throwaway ap-build-local:latest container with SITL under
-qemu-aarch64 -cpu max (othercpu/run_one.sh), on the template the warm-up
-built; a SITL seen running natively makes its row LOST.
+leave markers, and any not from the service's own suite listing (an empty or
+unreadable marker included) is a violation (exit 1). The markers live on a
+tmpfs that a stop or restart empties, so each reading is merged with the
+run's earlier ones, never replacing them. othercpu runs SMOKE_SUBSET by
+default, 4 at a time, each test in a throwaway ap-build-local:latest
+container with SITL under qemu-aarch64 -cpu max (othercpu/run_one.sh), on the
+template the warm-up built; its row is LOST unless the watcher saw SITL under
+the wrapper and never saw it running natively.
 
 Run directory (compare.py's layout, H39):
   DIR/run.json      label, profile, commit, ref, api, container, image_id,
@@ -61,9 +64,9 @@ Run directory (compare.py's layout, H39):
   DIR/raw/<batch>/  each batch as fetched; its test moves to DIR/tests/,
                     except the warm-up's, and a LOST attempt's returns here
                     when its test runs again
-  DIR/plant-markers.txt  hostile: the plant markers read after the run
+  DIR/plant-markers.txt  hostile: every plant marker line read, merged
 othercpu rows have batch othercpu and test_id othercpu-<nnnn>, and their test
-directories also hold rc and native-sitl.txt.
+directories also hold rc, native-sitl.txt and wrapped-sitl.txt.
 A row's batch is <label>-<UTC>-<nnnn>, nnnn its test's place in the sorted
 list; the label is <profile>-<commit[:10]>. Its state is the service's, or
 LOST when the test has no verdict: no test.log, a build error (a wall-clock
@@ -114,8 +117,13 @@ STRESS_WORKER = "done " + STRESS_TAG     # a stress worker's args, not the loop 
 LOAD_CHECK_S, LOAD_POLL_S = 60, 0.5      # how long the stress may take to start (not a verdict)
 SLOTS = 16                                # usable SITL slots for the profiles that run 16 at a time
 MAX_SITL_INSTANCES = "19"                 # the replica's pool: 19, less banned slots 0, 8 and 9
-PLANT_CLEAR = "rm -f /tmp/hostile-plant-mavextra.*"
-PLANT_READ = "cat /tmp/hostile-plant-mavextra.* 2>/dev/null; exit 0"
+MARKERS = "/tmp/hostile-plant-mavextra."
+PLANT_CLEAR = f"rm -f {MARKERS}*"
+# Every line of every marker; an empty marker file, or one that cannot be read, is
+# named instead (and so is a violation). awk ends a last line that lacks a newline.
+PLANT_READ = (f'for f in {MARKERS}*; do [ -e "$f" ] || continue; grep -q "[^[:space:]]" "$f"; r=$?; '
+              'if [ $r -eq 1 ]; then echo "empty marker $f"; elif [ $r -ne 0 ]; then echo "unreadable marker $f"; '
+              'else awk 1 "$f" || echo "unreadable marker $f"; fi; done; exit 0')
 
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
 FULL_TEST = re.compile(r"test\.(Plane|QuadPlane)\.\w+")
@@ -125,7 +133,10 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 BUILD_ERROR = re.compile(r"^Build error: ", re.M)
 INFRA_EXIT = re.compile(r"Infrastructure error \(exit code (-?[0-9]+)\)")
 POOL_LINE = re.compile(r"^=== Waiting for SITL instance \(\d+/(\d+) free\) ===$", re.M)
+# The othercpu watcher's patterns, passed to othercpu/run_one.sh (minor i): a
+# SITL running natively, and one running under the qemu-aarch64 wrapper.
 NATIVE_SITL = re.compile(r"^([^ ]*/)?arduplane(\.real)?( |$)")
+WRAPPED_SITL = re.compile(r"^([^ ]*/)?qemu-aarch64( [^ ]+)* ([^ ]*/)?arduplane(\.real)?( |$)")
 
 # The API is on this machine: never send it through a configured proxy.
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -341,9 +352,10 @@ def _deliverable(run_dir):
     if warmup is not None and not (isinstance(warmup, dict) and isinstance(warmup.get("state"), str)
                                    and LABEL.fullmatch(str(warmup.get("batch", "")))):
         raise Refused(f"cannot deliver {run_dir}: run.json has a bad warmup {warmup!r}")
-    problems = meta.get("load_problems", [])
-    if not isinstance(problems, list) or not all(isinstance(p, str) for p in problems):
-        raise Refused(f"cannot deliver {run_dir}: run.json has bad load_problems {problems!r}")
+    for key in ("load_problems", "plant_violations"):
+        values = meta.get(key, [])
+        if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+            raise Refused(f"cannot deliver {run_dir}: run.json has bad {key} {values!r}")
     return rows, meta
 
 
@@ -351,8 +363,9 @@ def desktop(run_dir: str, dest: str, lane: str) -> tuple[int, int]:
     '''Deliver a finished run (H4): its rows to dest/GREEN|RED, its warm-up
     to dest/WARMUP (J9), and the lane to dirname(dest)/README.md as
     replica.py's desktop does, plus the warm-up's line and the run's recorded
-    load problems. Refused (nothing written) unless the run finished and its
-    verdicts and run.json read. Returns (green, red) of the rows.'''
+    load problems and plant violations. Refused (nothing written) unless the
+    run finished and its verdicts and run.json read. Returns (green, red) of
+    the rows.'''
     rows, meta = _deliverable(run_dir)
     states = {family_name(test): row.state for test, row in rows.items()}
     green, red = replica.desktop_export(os.path.join(run_dir, "tests"), states, dest)
@@ -367,6 +380,8 @@ def desktop(run_dir: str, dest: str, lane: str) -> tuple[int, int]:
         text += f"\nwarm-up {warmup['state']} (build only, not a result row)\n"
     if meta.get("load_problems"):
         text += "\nload problems: " + "; ".join(meta["load_problems"]) + "\n"
+    if meta.get("plant_violations"):
+        text += "\nplant violations: " + "; ".join(meta["plant_violations"]) + "\n"
     separator = "\n" if os.path.isfile(readme) and os.path.getsize(readme) else ""
     with open(readme, "a", encoding="utf-8") as f:
         f.write(separator + text)
@@ -575,8 +590,8 @@ def _read_rc(path):
 def _othercpu_row(p, commit, out, test, number):
     '''Run test in a throwaway ap-build-local:latest container, SITL under
     p.wrapper (othercpu/run_one.sh), on the template the warm-up built. The
-    row is LOST without an exit status or the native-SITL watcher's record,
-    or if the watcher saw SITL running natively.'''
+    row is LOST without an exit status, if the watcher saw SITL running
+    natively, or unless it saw SITL under the wrapper (minor h).'''
     test_dir = os.path.abspath(os.path.join(out, "tests", family_name(test)))
     os.makedirs(test_dir)
     start = time.monotonic()
@@ -584,28 +599,35 @@ def _othercpu_row(p, commit, out, test, number):
           "-v", f"{LOCAL}_autotest-workdir:/w:ro", "-v", f"{LOCAL}_shared-ardupilot:/data/shared-ardupilot:ro",
           "-v", os.path.join(DET, "othercpu") + ":/det:ro", "-v", test_dir + ":/out",
           "--tmpfs", "/data/autotest-workdir/worktrees:rw,exec,size=4g,mode=1777",
-          "--entrypoint", "bash", IMAGE, "/det/run_one.sh", f"bld-{build_key(commit)}-plane", test, p.wrapper])
+          "--entrypoint", "bash", IMAGE, "/det/run_one.sh", f"bld-{build_key(commit)}-plane", test, p.wrapper,
+          NATIVE_SITL.pattern, WRAPPED_SITL.pattern])
     wall_s = round(time.monotonic() - start, 1)
     rc = _read_rc(os.path.join(test_dir, "rc"))
-    seen = _read_lines(os.path.join(test_dir, "native-sitl.txt"))
-    if seen:
-        print(f"proof.py: {test}: SITL ran natively, not under {p.wrapper}: {native_sitl(seen) or seen}", file=sys.stderr)
-    state = "LOST" if rc is None or seen is None or seen else state_for_returncode(rc)
+    native = _read_lines(os.path.join(test_dir, "native-sitl.txt"))
+    wrapped = _read_lines(os.path.join(test_dir, "wrapped-sitl.txt"))
+    if native:
+        print(f"proof.py: {test}: SITL ran natively, not under {p.wrapper}: {native_sitl(native) or native}", file=sys.stderr)
+    if not wrapped:
+        print(f"proof.py: {test}: the watcher never saw SITL under {p.wrapper}", file=sys.stderr)
+    state = "LOST" if rc is None or native is None or native or not wrapped else state_for_returncode(rc)
     return Row(test, state, "othercpu", f"othercpu-{number:04d}", wall_s)
 
 
-def _plant_check(p, out):
-    '''Read the hostile replica's plant markers into out/plant-markers.txt;
-    returns the violations. Markers that cannot be read count as one.'''
+def _plant_check(p, out, meta):
+    '''Read the hostile replica's plant markers and merge them into
+    out/plant-markers.txt (A1 Important 2): the markers sit on a tmpfs that a
+    stop or restart empties, so a reading never replaces an earlier one. The
+    violations are the run's recorded ones, those of every marker line ever
+    read, and a reading that failed. Returns them.'''
     proc = _run([DOCKER, "exec", p.container, "sh", "-c", PLANT_READ])
-    if proc.returncode != 0:
-        violations = [f"plant markers not read: docker exec {p.container}: exit {proc.returncode}"]
-    else:
-        _write_atomic(os.path.join(out, "plant-markers.txt"), proc.stdout)
-        violations = plant_violations(proc.stdout.splitlines())
-    for violation in violations:
+    lines = [line for line in proc.stdout.splitlines() if line.strip()] if proc.returncode == 0 else []
+    failed = [] if proc.returncode == 0 else [f"plant markers not read: docker exec {p.container}: exit {proc.returncode}"]
+    path = os.path.join(out, "plant-markers.txt")
+    merged = _union(_read_lines(path) or [], lines)
+    _write_atomic(path, "".join(line + "\n" for line in merged))
+    for violation in plant_violations(lines) + failed:
         print(f"proof.py: pymavlink plant executed: {violation}", file=sys.stderr)
-    return violations
+    return _union(_union(meta.get("plant_violations") or [], plant_violations(merged)), failed)
 
 
 def _replica_row(p, commit, ref, out, test, batch):
@@ -767,10 +789,11 @@ def _write_meta(out, meta):
 def _run_exit(p, meta, done):
     '''The run's exit as its run.json records it (A1 Important 1): 0 when
     every row is a verdict, the run finished, and it recorded no load problem
-    (and, for hostile, no plant violation); 1 otherwise.'''
+    (and, for hostile, a plant check that found no violation: plant_violations
+    present and empty); 1 otherwise.'''
     if _rows_exit(done) or not meta.get("finished_utc") or meta.get("load_problems"):
         return 1
-    if p.name == HOSTILE and meta.get("plant_violations"):
+    if p.name == HOSTILE and meta.get("plant_violations") != []:
         return 1
     return 0
 
@@ -787,7 +810,7 @@ def _finish(p, out, meta):
     '''The end checks after the last row (for hostile, the plant check), then
     finished_utc.'''
     if p.name == HOSTILE:
-        meta["plant_violations"] = _plant_check(p, out)
+        meta["plant_violations"] = _plant_check(p, out, meta)
     meta["finished_utc"] = _utc()
     _write_meta(out, meta)
 
