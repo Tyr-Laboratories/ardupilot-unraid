@@ -5,9 +5,10 @@ A plant for the hostile replica (design 8.8, proof profile 4), mounted at
 mavexpression, which mavutil imports, loads $HOME/.pymavlink/mavextra.py and
 imports * from it. A hermetic harness runs with another HOME, so this never
 runs under it; if it does, it leaves a marker naming the program, which
-proof.py reads after a hostile run. Only the service's own suite listing
-(python3 -c <snippet> <vehicle>) may load it. Markers are appended, so a
-later process that reuses a pid adds a line rather than replacing one.
+proof.py reads after a hostile run. The service runs the repository's code
+for itself, its builds and suite listings, with another HOME too (_clean_env
+in docker/autotest/app.py), so nothing may load it. Markers are appended, so
+a later process that reuses a pid adds a line rather than replacing one.
 '''
 
 import os

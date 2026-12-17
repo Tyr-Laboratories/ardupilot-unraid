@@ -410,7 +410,7 @@ class ProofTest(unittest.TestCase):
 
     def test_plant_read(self):
         # minor j: the read loop gives every marker line (an append-mode file can hold several), and names an
-        # empty marker file and one it cannot read; all but the service's own listing are violations
+        # empty marker file and one it cannot read; every one is a violation, the suite listing's included
         markers = os.path.join(self.tmp, "markers")
         os.makedirs(markers)
         prefix = os.path.join(markers, "hostile-plant-mavextra.")
@@ -425,8 +425,8 @@ class ProofTest(unittest.TestCase):
             "['-c', 'Plane']", "['x.py']", "empty marker " + prefix + "12", "['y.py']",
             "unreadable marker " + prefix + "14", "empty marker " + prefix + "15"]))
         self.assertEqual(sorted(proof.plant_violations(proc.stdout.splitlines())), sorted([
-            "['x.py']", "empty marker " + prefix + "12", "['y.py']", "unreadable marker " + prefix + "14",
-            "empty marker " + prefix + "15"]))
+            "['-c', 'Plane']", "['x.py']", "empty marker " + prefix + "12", "['y.py']",
+            "unreadable marker " + prefix + "14", "empty marker " + prefix + "15"]))
 
     def test_verdicts_roundtrip(self):
         run = os.path.join(self.tmp, "run")
@@ -995,21 +995,21 @@ class RunTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.out("desk")))
 
     def test_plants(self):
-        # the service's own suite listing (python3 -c <snippet> <vehicle>) may load the plant; nothing else may
+        # nothing may load the plant, the service's suite listing (python3 -c <snippet> <vehicle>) included
         self.assertEqual(proof.plant_violations(["['-c', 'Plane']\n", "['Tools/autotest/autotest.py', 'test.Plane.X']\n"]),
-                         ["['Tools/autotest/autotest.py', 'test.Plane.X']"])
+                         ["['-c', 'Plane']", "['Tools/autotest/autotest.py', 'test.Plane.X']"])
         self.host.results.update({A: GOOD, B: GOOD})
         # H40: the hostile replica must run the local replica's image and manifest
         self.host.images[HOSTILE] = "sha256:" + "e" * 64
         self.assertEqual(self.run_profile("hostile", self.out("h0"), [A, B]), 2)
         self.assertEqual(self.host.replica_runs(), [])
         self.host.images[HOSTILE] = IMG
-        # a marker from before the run is cleared first; the markers are read after the last test
+        # a marker from before the run is cleared first; the markers are read after the last test, and a run
+        # that left none passes
         self.host.markers[HOSTILE] = ["['old']\n"]
-        self.host.plants = {A: "['-c', 'Plane']\n"}
         out = self.out("h1")
         self.assertEqual(self.run_profile("hostile", out, [A, B]), 0)
-        self.assertEqual(read(os.path.join(out, "plant-markers.txt")), "['-c', 'Plane']\n")
+        self.assertEqual(read(os.path.join(out, "plant-markers.txt")), "")
         self.assertEqual(json.loads(read(os.path.join(out, "run.json")))["plant_violations"], [])
         runs = self.host.run_indices()
         self.assertEqual(self.host.calls[runs[0]][2:6], ["--api", self.api.url, "--container", HOSTILE])
@@ -1062,6 +1062,20 @@ class RunTest(unittest.TestCase):
         proof.desktop(out, self.out("desk/h4"), "hostile smoke")
         self.assertIn("plant violations: plant markers not read: docker exec ap-build-hostile: exit 1",
                       read(self.out("desk/README.md")).split("## h4", 1)[1])
+
+    def test_listing_marker_is_violation(self):
+        # WP8 hostile fix: the service's suite listings run in its clean environment, as its builds do, so no
+        # service process may load the plant. A marker of the listing's `python3 -c <snippet> <vehicle>`, which the
+        # plant check used to pass, is a violation like any other: recorded and printed, and the run exits 1
+        self.assertEqual(proof.plant_violations(["['-c', 'Plane']\n"]), ["['-c', 'Plane']"])
+        self.host.results.update({A: GOOD, B: GOOD})
+        self.host.plants = {A: "['-c', 'Plane']\n"}
+        out = self.out("listing")
+        self.assertEqual(self.run_profile("hostile", out, [A, B]), 1)
+        self.assertEqual(meta_of(out)["plant_violations"], ["['-c', 'Plane']"])
+        self.assertEqual(read(os.path.join(out, "plant-markers.txt")), "['-c', 'Plane']\n")
+        self.assertIn("proof.py: pymavlink plant executed: ['-c', 'Plane']\n", self.err.getvalue())
+        self.assertEqual({t: r.state for t, r in proof.read_verdicts(out).items()}, {A: "SUCCESS", B: "SUCCESS"})
 
     def main(self, argv):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -1254,11 +1268,10 @@ class RunTest(unittest.TestCase):
         self.assertEqual((meta_of(out)["plant_violations"], [w["plants"] for w in meta_of(out)["windows"]]), ([], ["read"]))
 
     def test_plant_evidence_kept(self):
-        # N1: a correct run is never refused. The markers were stored, then the container restarted: the
-        # resume passes, and so does a resume with nothing to run after another restart
+        # N1: a correct run is never refused. Its window's reading (no marker) was stored, then the container
+        # restarted: the resume passes, and so does a resume with nothing to run after another restart
         argv = self.hostile_a_then_b()
         self.host.results[B] = ("FAILURE", ID + "\n" + BUILD_ERROR, {})
-        self.host.plants = {A: "['-c', 'Plane']\n"}         # the service's own suite listing
         out = self.out("restarted")
         self.assertEqual(self.main(argv(out)), 1)               # B is LOST
         self.host.wipe(HOSTILE)

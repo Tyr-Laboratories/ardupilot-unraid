@@ -57,9 +57,9 @@ CPUs by docker update --cpus 2, removed afterwards by recreating the container
 (--cpus 0 keeps the quota). MAX_SITL_INSTANCES=19 leaves 16 usable slots.
 hostile runs 16 at a time on the hostile replica (hostile/, port 8001), which
 must run the local replica's image and manifest (H40); its pymavlink plants
-leave markers, and any not from the service's own suite listing (an empty or
-unreadable marker included) is a violation (exit 1). The markers live on a
-tmpfs that a stop or restart empties, so they are read whenever a window
+leave markers, and every marker (an empty or unreadable one included) is a
+violation (exit 1): no service process may load a plant. The markers live on
+a tmpfs that a stop or restart empties, so they are read whenever a window
 ends, stopped early included, and each reading is merged with the run's
 earlier ones, never replacing them; a reading that fails, by a non-zero exit
 or an error, is a violation. A reading that covers batches whose markers were
@@ -102,7 +102,6 @@ infrastructure exit, or a test that was cancelled or never finished.
 '''
 
 import argparse
-import ast
 import concurrent.futures
 import hashlib
 import http.client
@@ -274,22 +273,11 @@ def compose_env(environ: Mapping[str, str]) -> dict[str, str]:
 
 def plant_violations(markers: list[str]) -> list[str]:
     '''The hostile replica's plant markers (each the repr of a program's
-    sys.argv) other than the service's own suite listing, which runs
-    `python3 -c <snippet> <vehicle>` with the service's HOME (_get_subtests,
-    docker/autotest/app.py) and so may load the plant. A marker that is not
-    a list is a violation too; blank lines are skipped.'''
-    violations = []
-    for marker in markers:
-        text = marker.strip()
-        if not text:
-            continue
-        try:
-            argv = ast.literal_eval(text)
-        except Exception:
-            argv = None
-        if not (isinstance(argv, list) and len(argv) == 2 and argv[0] == "-c"):
-            violations.append(text)
-    return violations
+    sys.argv), every one a violation, whatever wrote it: the service runs the
+    repository's code for itself, its suite listings included, with another
+    HOME (_clean_env, docker/autotest/app.py), so no service process may load
+    the plant. Blank lines are skipped.'''
+    return [marker.strip() for marker in markers if marker.strip()]
 
 
 def native_sitl(ps_lines: list[str]) -> list[str]:

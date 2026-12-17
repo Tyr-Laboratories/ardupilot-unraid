@@ -371,12 +371,12 @@ harshest profiles. Their unit tests run with the rest (see Tests, above).
   tests, a known `end_check`, and `load_problems` of strings.
 - `finished_utc` is set once the end checks ran; until then the run is
   unfinished.
-- `plant_violations` (hostile) is every marker the plant check found that is
-  not the service's own suite listing (an empty or unreadable marker
-  included), merged with the run's earlier readings: the markers sit on a
-  tmpfs that a stop or restart empties, so they are read whenever a window
-  ends, stopped early included. A reading that fails, by a non-zero exit or
-  an error, is a violation.
+- `plant_violations` (hostile) is every marker the plant check found,
+  whatever wrote it (an empty or unreadable marker included), merged with
+  the run's earlier readings: the markers sit on a tmpfs that a stop or
+  restart empties, so they are read whenever a window ends, stopped early
+  included. A reading that fails, by a non-zero exit or an error, is a
+  violation.
 - `plant_sentinel` (hostile) names the run's sentinel,
   `/tmp/hostile-plant-run.<plant_sentinel>` on the hostile replica, written
   before each invocation's warm-up. A window's `plants` is null until a
@@ -513,7 +513,9 @@ volumes, set up so that every host difference found is present at once:
   `SITL_WATCHDOG_RESET`, `SITL_PANIC_EXIT` and `MAVLINK_DIALECT`;
 - `hostile/pymavlink-home` planted as the service's `~/.pymavlink`: a custom
   mode map, and a `mavextra.py` that leaves a marker whenever pymavlink loads
-  it. Any marker but the service's own suite listing is a violation.
+  it. Any marker is a violation: the service runs the repository's code for
+  itself, its builds and suite listings, with another HOME (`_clean_env` in
+  `docker/autotest/app.py`), and the harness makes its own.
 
 A hostile run refuses another image or manifest than `ap-build-local`'s, so
 recreate it (`up -d --force-recreate`) after rebuilding that image. Never
