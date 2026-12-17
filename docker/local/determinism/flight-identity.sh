@@ -8,11 +8,12 @@
 #   - bin/arduplane.bin is byte-identical across all three builds;
 #   - bin/arduplane.apj is byte-identical between the two base builds, and
 #     head's JSON equals control-a's once git_identity is removed from both;
+#   - each clone's HEAD is the SHA it was asked for;
 #   - each build's git_identity equals its own git rev-parse --short=8 HEAD
 #     (chibios.py writes it from git, with no environment override).
 #
 # Run it in a throwaway replica container, which needs the network for the
-# ARM toolchain download:
+# ARM toolchain download, with $MAIN the main extpos checkout (not a worktree):
 #   docker run --rm --entrypoint /bin/bash -v "$MAIN:/host/extpos:ro" \
 #       -v "$DET:/det:ro" ap-build-local:latest /det/flight-identity.sh <base> <head>
 # It starts as root to install the toolchain, then builds and compares as
@@ -23,6 +24,9 @@
 # control-a, control-b and head, then IDENTICAL (exit 0), or one "DIFF ..."
 # line per difference and DIFFERENT (exit 1). Download, git and build output
 # goes to stderr. Exit 2 is a usage error, 3 any other failure.
+
+# -E: the ERR trap below must also fire inside functions and command
+# substitutions, so that an unexpected failure there exits 3 as well.
 set -eEuo pipefail
 
 TOOLCHAIN_URL=https://firmware.ardupilot.org/Tools/STM32-tools/gcc-arm-none-eabi-10-2020-q4-major-aarch64-linux.tar.bz2
@@ -35,8 +39,12 @@ LABELS=(control-a control-b head)
 DIRS=(/w/a/ardupilot /w/b/deeper/path/ardupilot /w/c/ardupilot)
 GENERATED=(ap_version.h hwdef.h hw.dat ap_romfs_embedded.h ldscript.ld)
 
+# Exported before the stages split, so no way into a build can skip it.
+export CCACHE_DISABLE=1
+
 # The .apj keys whose values differ between two files, those named after the
-# two paths left out of both.
+# two paths left out of both. Values compare as canonical JSON text, because
+# Python's == counts 0 and false, or 1 and 1.0, as equal.
 APJ_KEYS='
 import json
 import sys
@@ -44,9 +52,9 @@ a, b = (json.load(open(p)) for p in sys.argv[1:3])
 for k in sys.argv[3:]:
     a.pop(k, None)
     b.pop(k, None)
-missing = object()
 for k in sorted(set(a) | set(b)):
-    if a.get(k, missing) != b.get(k, missing):
+    va, vb = (json.dumps(d[k], sort_keys=True) if k in d else None for d in (a, b))
+    if va != vb:
         print(k)
 '
 
@@ -81,7 +89,8 @@ BASE=$1
 HEAD=$2
 
 if [ "$(id -u)" -eq 0 ]; then
-    [ -d "$REPO/.git" ] || usage "mount the extpos checkout read-only at $REPO"
+    [ -e "$REPO/.git" ] || usage "mount the main extpos checkout read-only at $REPO"
+    [ -d "$REPO/.git" ] || usage "$REPO/.git is not a directory: mount the main checkout, not a worktree (its .git holds the module stores)"
     [ -f /det/submodules.sh ] || usage "mount docker/local/determinism read-only at /det"
     tarball=/tmp/${TOOLCHAIN_URL##*/}
     note "downloading $TOOLCHAIN_URL"
@@ -93,12 +102,17 @@ if [ "$(id -u)" -eq 0 ]; then
     rm "$tarball"
     mkdir /w
     chown ardupilot:ardupilot /w
-    export PATH=$TOOLCHAIN_BIN:$PATH CCACHE_DISABLE=1
+    export PATH=$TOOLCHAIN_BIN:$PATH FLIGHT_IDENTITY_FROM_ROOT=1
     exec gosu ardupilot /bin/bash "${BASH_SOURCE[0]}" "$BASE" "$HEAD" 1>&3 3>&-
 fi
-[ "$(id -un)" = ardupilot ] || usage "start it as root in an ap-build-local container"
+# The ardupilot stage runs only when the root stage started it.
+if [ "${FLIGHT_IDENTITY_FROM_ROOT:-}" != 1 ] || [ "$(id -un)" != ardupilot ]; then
+    note "must be started as root, in a throwaway ap-build-local container"
+    exit 2
+fi
+unset FLIGHT_IDENTITY_FROM_ROOT
 
-gcc_version=$(arm-none-eabi-gcc --version) || fail "no arm-none-eabi-gcc on PATH; start flight-identity.sh as root"
+gcc_version=$(arm-none-eabi-gcc --version) || fail "no arm-none-eabi-gcc on PATH"
 gcc_version=${gcc_version%%$'\n'*}
 [[ $gcc_version == *" $GCC_VERSION" ]] || fail "arm-none-eabi-gcc is '$gcc_version', expected '... $GCC_VERSION'"
 note "$gcc_version"
@@ -116,10 +130,12 @@ build() {  # <label> <sha> <dir>
     cd /
 }
 
-sha256() {  # <file>
+sha256() {  # <file>: fails by itself, without relying on set -E, rather than print a bad hash
     local sum
-    sum=$(sha256sum "$1")
-    echo "${sum%% *}"
+    sum=$(sha256sum "$1") || return 1
+    sum=${sum%% *}
+    [[ $sum =~ ^[0-9a-f]{64}$ ]] || return 1
+    echo "$sum"
 }
 
 ok=1
@@ -194,6 +210,8 @@ if ! cmp -s "${OUT[0]}/bin/arduplane.apj" "${OUT[1]}/bin/arduplane.apj"; then
 fi
 apj_diff 0 2 git_identity
 for i in 0 1 2; do
+    checkout=$(git -C "${DIRS[$i]}" rev-parse HEAD)
+    [ "$checkout" = "${SHAS[$i]}" ] || differ "${LABELS[$i]} checkout $checkout ${SHAS[$i]}"
     want=$(git -C "${DIRS[$i]}" rev-parse --short=8 HEAD)
     got=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1])).get("git_identity", ""))' \
         "${OUT[$i]}/bin/arduplane.apj")

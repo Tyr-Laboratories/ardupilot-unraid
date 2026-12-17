@@ -155,6 +155,14 @@ docker run --rm --entrypoint /bin/bash -v "$MAIN:/host/extpos:ro" -v "$DET:/det:
     ap-build-local:latest /det/flight-identity.sh <base-sha> <head-sha>
 ```
 
+`$MAIN` is the main extpos checkout,
+`/Users/jforbes/Documents/Development.nosync/ardupilot-starnav-extpos`, and
+`$DET` is this directory. `$MAIN` cannot be a worktree: a worktree's `.git` is
+a file that points into the main checkout's `.git`, outside the mount, and the
+module stores that `submodules.sh` and the image's gitconfig use are in the
+main checkout's `.git/modules`. If `/host/extpos/.git` is not a directory, the
+script exits 2 and says so.
+
 The flight-build identity check (T26; B11, G11): the determinism work must not
 change what flies. It builds CubeOrangePlus `arduplane` from `<base-sha>` twice,
 as `control-a` in `/w/a/ardupilot` and `control-b` in
@@ -164,46 +172,73 @@ as `control-a` in `/w/a/ardupilot` and `control-b` in
 - `build/CubeOrangePlus/bin/arduplane.bin` is byte-identical in all three;
 - `arduplane.apj` is byte-identical between the two base builds, and head's
   JSON equals `control-a`'s once `git_identity` is removed from both;
+- each clone's `HEAD` is the SHA it was asked for;
 - each build's `git_identity` equals its own `git rev-parse --short=8 HEAD`
   (`chibios.py` takes it from git; no environment variable overrides it).
+
+The evidence covers `arduplane.bin` and `arduplane.apj` only: the image has no
+`intelhex` module (configure prints `Checking for intelhex module: disabled`),
+so the build makes no `.hex` or `_with_bl.hex`.
 
 It runs in its own throwaway container, not devbox, because it starts as root:
 it downloads the aarch64 `gcc-arm-none-eabi-10-2020-q4-major` toolchain from
 `firmware.ardupilot.org` (so the container needs the network), requires its
-sha256 and `10.2.1 20201103 (release)`, and installs it in `/opt`. It then
-builds and compares as `ardupilot`, whose global gitconfig resolves the fork's
-mavlink and DSDL submodule URLs into the checkout mounted read-only at
-`/host/extpos`; root's git refuses these clones. Each build is a
-`git clone --shared` of `/host/extpos` checked out at the SHA, `submodules.sh`
-against `/host/extpos/.git`,
+sha256 and `10.2.1 20201103 (release)`, and installs it in `/opt`. The root
+stage then starts the `ardupilot` stage, which builds and compares. Started any
+other way (for example with `docker run --user ardupilot`), the script exits 2
+with `must be started as root, in a throwaway ap-build-local container`.
+`ardupilot`'s global gitconfig resolves the fork's mavlink and DSDL submodule
+URLs into the checkout mounted read-only at `/host/extpos`; root's git refuses
+these clones. Each build is a `git clone --shared` of `/host/extpos` checked
+out at the SHA, `submodules.sh` against `/host/extpos/.git`,
 `./waf configure --board CubeOrangePlus --no-submodule-update`, and
 `./waf plane` with `GIT_VERSION=00000000`,
 `GIT_VERSION_EXTENDED=0000000000000000`, `GIT_VERSION_INT=0`,
-`AP_BUILD_ROOT=/build` and ccache disabled. Never add `--consistent-builds`:
-it changes the flags and squashes `__AP_LINE__`.
+`AP_BUILD_ROOT=/build` and `CCACHE_DISABLE=1` (exported before the stages
+split). Never add `--consistent-builds`: it changes the flags and squashes
+`__AP_LINE__`.
 
 Stdout holds only results; download, git and build output goes to stderr. It
 prints `<label> <bin sha256> <apj sha256>` for `control-a`, `control-b` and
 `head`, then `IDENTICAL`, and exits 0. Otherwise it prints one line per
 difference, then `DIFFERENT`, and exits 1:
 
-- `DIFF control-a <b> arduplane.bin`, then, for that pair, each generated file
-  under `build/CubeOrangePlus/` that differs (`ap_version.h`, `hwdef.h`,
-  `hw.dat`, `ap_romfs_embedded.h`, `ldscript.ld`; `missing` if a build lacks
-  it) and `DIFF control-a <b> section <name>` for each ELF section of
-  `bin/arduplane` whose `objcopy -O binary --only-section` output differs or
-  that only one build has. That output holds loadable contents only, so the
-  debug sections, which hold the build path, never show.
+- `DIFF control-a <b> arduplane.bin`, then, for that pair:
+  - `DIFF control-a <b> <file>` for each generated file under
+    `build/CubeOrangePlus/` that differs (`ap_version.h`, `hwdef.h`, `hw.dat`,
+    `ap_romfs_embedded.h`, `ldscript.ld`), or
+    `DIFF control-a <b> <file> missing` if a build lacks it;
+  - `DIFF control-a <b> section <name>` for each ELF section of
+    `bin/arduplane` whose `objcopy -O binary --only-section` output differs,
+    and `DIFF control-a <b> section <name> only in <label>` for a section that
+    only one build has. That output holds loadable contents only, so the debug
+    sections, which hold the build path, never show.
 - `DIFF control-a control-b arduplane.apj`, and
   `DIFF control-a <b> apj-key <key>` for each `.apj` key whose value differs
-  (`git_identity` left out for `head`).
+  (`git_identity` left out for `head`). Values compare as canonical JSON
+  text, so `0`, `false` and `0.0` all differ.
+- `DIFF <label> checkout <clone HEAD> <requested sha>`.
 - `DIFF <label> git_identity <apj value> <rev-parse value>`.
 
-Exit 2 is a usage error (not two full SHAs, a missing mount, or not started as
-root); exit 3 is any other failure (download, checksum, toolchain, clone,
-submodules or build). A run takes a few minutes: run it in the background. To
-keep the builds for a triage, replace `--rm` with `--name flight-identity`,
-`docker cp` what you need out of the stopped container (for example
+Exit 2 is a usage error: not two full SHAs, a missing mount, a worktree
+mounted at `/host/extpos`, or not started as root. Exit 3 is any other
+failure, and stdout then has neither `IDENTICAL` nor `DIFFERENT`. It covers:
+
+- the toolchain download, its checksum or its install;
+- preparing `/w`;
+- the compiler check;
+- a clone, a checkout (for example a SHA the checkout lacks), `submodules.sh`,
+  configure or a build;
+- a missing `.bin` or `.apj`;
+- `git rev-parse`;
+- a failing triage step (`objdump`, `objcopy` or its temporary directory);
+- a malformed `.apj`;
+- writing to stdout.
+
+The triage and `.apj` failures can come after some `DIFF` lines. A run takes a
+few minutes: run it in the background. To keep the builds for a triage,
+replace `--rm` with `--name flight-identity`, `docker cp` what you need out of
+the stopped container (for example
 `flight-identity:/w/c/ardupilot/build/CubeOrangePlus/bin/arduplane`), then
 `docker rm flight-identity`.
 
