@@ -448,7 +448,7 @@ proof.py desktop RUN_DIR DEST --lane TEXT
 | saturated | ap-build-local | 16 | one busy loop per CPU inside the container (`detfix-stress`), stopped afterwards |
 | throttled | ap-build-local | 16 | `docker update --cpus 2`; afterwards the container is recreated (`--cpus 0` keeps the quota), and `NanoCpus` 0 and cpu.max `max 100000` are checked |
 | hostile | ap-build-hostile (port 8001) | 16 | the hostile replica, below |
-| othercpu | throwaway containers | 4 | `SMOKE_SUBSET` by default, with SITL under `qemu-aarch64 -cpu max` on the template the warm-up built; a row is LOST unless the watcher saw SITL under the wrapper and never saw it running natively |
+| othercpu | throwaway containers | 4 | `SMOKE_SUBSET` by default, with SITL under `qemu-aarch64 -cpu max` on the template the warm-up built (its checkout also mounted at the template's path, so a waf build in it works, as on the replica); a row is LOST unless the watcher saw SITL under the wrapper and never saw it running natively, and every row is LOST when the template was not configured with `--no-submodule-update`, as the service configures them |
 
 ### SITL slots
 

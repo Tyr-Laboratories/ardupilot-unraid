@@ -7,7 +7,8 @@
 # read-only at /data/shared-ardupilot, a tmpfs at
 # /data/autotest-workdir/worktrees, and the test's directory of the run at
 # /out. It runs TEST as the replica's service does (autotest.py --speedup 100),
-# on an overlay of the build template TEMPLATE (bld-<key>-plane), but with
+# on an overlay of the build template TEMPLATE (bld-<key>-plane), also mounted
+# at the template's own path, as the service mounts a test's copy, but with
 # SITL under WRAPPER, e.g. "qemu-aarch64 -cpu max": a CPU without
 # floating-point traps and with SVE. NATIVE_RE and WRAPPED_RE are proof.py's
 # NATIVE_SITL and WRAPPED_SITL patterns (extended regular expressions). It
@@ -28,6 +29,16 @@ template=$1 test=$2 wrapper=$3 native=$4 wrapped=$5
 worktrees=/data/autotest-workdir/worktrees
 checkout=$worktrees/othercpu
 
+# A test that builds a waf target (Plane.Replay) builds in the checkout, as
+# the replica's service lets it (WP8a): only from a template configured with
+# --no-submodule-update, whose builds run no git on the source template's
+# metadata (not mounted here). Any other template is refused before rc is
+# written, so proof.py records the row LOST.
+if ! grep -qx "SUBMODULE_UPDATE = False" "/w/build_templates/$template/build/c4che/sitl_cache.py"; then
+    echo "run_one.sh: $template was not configured with --no-submodule-update" >&2
+    exit 2
+fi
+
 # An overlay's root takes its upper dir's owner, and the harness (uid 999)
 # writes detrun/, the logs link and the tlog at the checkout's root (J5).
 gosu ardupilot mkdir -p "$worktrees/.upper_othercpu" "$worktrees/.work_othercpu" "$checkout" \
@@ -35,6 +46,11 @@ gosu ardupilot mkdir -p "$worktrees/.upper_othercpu" "$worktrees/.work_othercpu"
 mount -t overlay overlay \
     -o "lowerdir=/w/build_templates/$template,upperdir=$worktrees/.upper_othercpu,workdir=$worktrees/.work_othercpu" \
     "$checkout" || exit 1
+# The template's waf lock file and build/c4che record its path on the
+# replica: mount the checkout there too, so a waf build in it finds the
+# project configured and writes into the checkout (WP8a).
+mkdir -p "/data/autotest-workdir/build_templates/$template" &&
+    mount --bind "$checkout" "/data/autotest-workdir/build_templates/$template" || exit 1
 
 : > /out/native-sitl.txt
 : > /out/wrapped-sitl.txt
