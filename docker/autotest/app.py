@@ -1083,6 +1083,7 @@ async def run_test_async(test_id: str, vehicle: str, test_target: str,
         await flush_log(test_info)
 
         instance_num = await sitl_instance_pool.get()
+        proc = None
         try:
             _set_state(test_info, "TESTING")
             test_info["log"] += f"=== SITL instance {instance_num} (ports {5760 + instance_num*10}+) ===\n"
@@ -1203,9 +1204,12 @@ async def run_test_async(test_id: str, vehicle: str, test_target: str,
                     await flush_log(test_info)
 
             await proc.wait()
-            _kill_test_processes(test_id, proc)
             test_info["process"] = None
         finally:
+            # However the test ends, kill its processes before its slot's
+            # ports can go to another test
+            if proc is not None:
+                _kill_test_processes(test_id, proc)
             # Return instance slot to pool
             sitl_instance_pool.put_nowait(instance_num)
 
