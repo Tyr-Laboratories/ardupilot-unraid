@@ -106,7 +106,8 @@ class LocalImageTest(unittest.TestCase):
                     self.assertEqual((proc.returncode, proc.stdout), (1, ""))
                     self.assertEqual(proc.stderr, f"[entrypoint] refusing to start: {path}, the git config with "
                                                   f"RT-150's URL rewrites, is not a regular file of root's, readable "
-                                                  f"by all and writable by root alone\n")
+                                                  f"by all and writable by root alone, in a directory only root can "
+                                                  f"write\n")
             proc = subprocess.run(["sh", check, ROOT_FILE], capture_output=True, text=True)
             self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, "", ""))
         entrypoint = read(os.path.join(LOCAL, "entrypoint.sh"))
@@ -182,6 +183,62 @@ class LocalImageTest(unittest.TestCase):
                   "echo exit $?; test -f /tmp/stores/outer/middle/inner/inner.txt && echo depth-2 checked out\n")
         proc = in_image(script, "ardupilot")
         self.assertEqual(proc.stdout.splitlines()[-2:], ["exit 0", "depth-2 checked out"], proc.stdout + proc.stderr)
+
+    def test_gitconfig_check_directory(self):
+        # WP8 hostile fix, follow-up 2, fix round 2: gitconfig-check.sh also requires the file's own directory to be the
+        # owner's and writable by the owner alone: a directory its group or others can write is refused, 0755 passes.
+        # The files and directories are the test's own, so their owner is given as the check's second argument
+        check = os.path.join(LOCAL, "gitconfig-check.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            for mode, rc in ((0o775, 1), (0o757, 1), (0o755, 0)):
+                with self.subTest(mode=oct(mode)):
+                    held = os.path.join(tmp, f"dir-{mode:o}")
+                    os.mkdir(held)
+                    path = os.path.join(held, "gitconfig")
+                    open(path, "w").close()
+                    os.chmod(path, 0o644)
+                    os.chmod(held, mode)
+                    proc = subprocess.run(["sh", check, path, str(os.getuid())], capture_output=True, text=True)
+                    self.assertEqual((proc.returncode, proc.stdout, proc.stderr.count("\n")), (rc, "", rc))
+
+    def test_checks_agree_in_image(self):
+        # WP8 hostile fix, follow-up 2, fix round 2: both git config checks, run as the image runs them, on fixtures
+        # made as root in a throwaway container. gitconfig-check.sh runs as root, as the entrypoint runs it, and
+        # app.py's _check_clean_gitconfig as the service user, as the service runs it. Both accept only root's 0644
+        # file in root's 0755 directory, and both refuse every other owner, mode and directory case. No git runs
+        cases = {   # name: shell lines, run as root, that make /fx/<name>/gitconfig; True if both checks accept it
+            "root 0644 in root 0755": ("chmod 644 $f", True),
+            "root 0600": ("chmod 600 $f", False),
+            "root 0640": ("chmod 640 $f", False),
+            "root 0664": ("chmod 664 $f", False),
+            "root 0666": ("chmod 666 $f", False),
+            "ardupilot's 0644": ("chmod 644 $f; chown ardupilot $f", False),
+            "a link to root's file": ("rm $f; ln -s /etc/passwd $f", False),
+            "missing": ("rm $f", False),
+            "in a directory its group can write": ("chmod 644 $f; chmod 775 $d", False),
+            "in a directory others can write": ("chmod 644 $f; chmod 757 $d", False),
+            "in ardupilot's directory": ("chmod 644 $f; chown ardupilot $d", False),
+        }
+        script = "set -e\nmkdir -p /fx\nchmod 755 /fx\n"
+        for n, (name, (make, _)) in enumerate(cases.items()):
+            script += f"d=/fx/{n}; f=$d/gitconfig; mkdir $d; chmod 755 $d; touch $f; {make}\n"
+        script += "set +e\n"
+        for n in range(len(cases)):
+            script += (f"sh /c.sh /fx/{n}/gitconfig 2>/dev/null; s=$?; "
+                       f"gosu ardupilot python3 /check.py /fx/{n}/gitconfig 2>/dev/null; echo \"{n} $s $?\"\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = os.path.join(tmp, "check.py")
+            with open(probe, "w", encoding="utf-8") as f:
+                f.write("import sys\nsys.path.insert(0, '/t')\nimport app\napp.CLEAN_GITCONFIG = sys.argv[1]\n"
+                        "app._check_clean_gitconfig()\n")
+            os.chmod(probe, 0o644)
+            proc = in_image(script, "root", f"{os.path.join(LOCAL, 'gitconfig-check.sh')}:/c.sh:ro",
+                            f"{os.path.join(os.path.dirname(LOCAL), 'autotest')}:/t:ro", f"{probe}:/check.py:ro")
+        verdicts = {}
+        for line in proc.stdout.splitlines():
+            n, shell, service = line.split()
+            verdicts[list(cases)[int(n)]] = (shell == "0", service == "0")
+        self.assertEqual(verdicts, {name: (ok, ok) for name, (_, ok) in cases.items()}, proc.stderr)
 
     def test_service_has_no_user_site(self):
         # WP8 hostile fix, follow-up: the service runs with PYTHONNOUSERSITE=1, so neither its own Python nor a

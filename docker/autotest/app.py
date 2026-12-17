@@ -535,16 +535,23 @@ def _check_clean_gitconfig():
     and in the clean environment skips a file it cannot read, so without this
     check RT-150's URL rewrites could be lost without a word; a file its group
     or others can write could lose them too. The service user reads root's
-    file through its "other" read bit, which is required."""
+    file through its "other" read bit, which is required. The directory that
+    holds the file must be root's too, and writable by root alone, or the
+    file could be replaced between this check and git's read."""
     try:
         found = os.lstat(CLEAN_GITCONFIG)
         mode = stat.filemode(found.st_mode)
+        parent = os.path.dirname(CLEAN_GITCONFIG)
+        held = os.stat(parent)
         if not stat.S_ISREG(found.st_mode) or found.st_uid != 0:
             why = f"is not a regular file of root's: {mode}, uid {found.st_uid}"
         elif found.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
             why = f"is writable by its group or others: {mode}"
         elif not found.st_mode & stat.S_IROTH or not os.access(CLEAN_GITCONFIG, os.R_OK):
             why = f"is not readable by the service user: {mode}"
+        elif not stat.S_ISDIR(held.st_mode) or held.st_uid != 0 or held.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            why = (f"is in {parent}, which is not a directory of root's that only root can write: "
+                   f"{stat.filemode(held.st_mode)}, uid {held.st_uid}")
         else:
             why = None
     except OSError as e:

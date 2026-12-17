@@ -946,6 +946,30 @@ class TestRunner(unittest.TestCase):
                     else:
                         app._check_clean_gitconfig()
 
+    def test_gitconfig_directory(self):
+        '''the git config's own directory must be root's and writable by root
+        alone, or the service user could replace the file between the check
+        and git's read: a directory its group or others can write, or one of
+        another user's, is refused, and root's 0755 directory is accepted. The
+        directory's stat is made up (WP8 hostile fix, follow-up 2, fix round
+        2).'''
+        self.set_app("CLEAN_GITCONFIG", ROOT_EMPTY_GITCONFIG)
+        parent = os.path.dirname(ROOT_EMPTY_GITCONFIG)
+        real, real_stat = os.stat(parent), os.stat
+        prefix = "^" + re.escape(f"{ROOT_EMPTY_GITCONFIG}, the git config with RT-150's URL rewrites")
+        for mode, uid, refused in ((0o775, 0, True), (0o757, 0, True), (0o755, 999, True), (0o755, 0, False)):
+            with self.subTest(mode=oct(mode), uid=uid):
+                held = os.stat_result((stat.S_IFDIR | mode, *real[1:4], uid, 0, *real[6:10]))
+
+                def fake(path, *args, held=held, **kwargs):
+                    return held if os.fspath(path) == parent else real_stat(path, *args, **kwargs)
+                with mock.patch.object(app.os, "stat", fake):
+                    if refused:
+                        with self.assertRaisesRegex(Exception, prefix):
+                            app._check_clean_gitconfig()
+                    else:
+                        app._check_clean_gitconfig()
+
     def test_shared_repo_git_needs_root_gitconfig(self):
         '''git on the shared repo keeps the service's environment, and gets
         RT-150's URL rewrites only through its global config's include of the

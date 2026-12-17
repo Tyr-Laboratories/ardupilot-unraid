@@ -47,14 +47,14 @@ inherits it, submodule recursion included, as git-submodule clears only git's
 local-env-vars, so for them the mappings do not hang on the service user's
 `~/.gitconfig`. Nothing starts in the clean environment, and no git runs on the
 shared repo, unless that file is a regular file of root's, not a link, that
-only root can write and the service user can read: git would run as if a
-missing one were empty, or skip it as a missing include or an unreadable file,
-and lose the mappings without a word. Such a refusal, like a clean home that is
-not empty, is an infrastructure ERROR, and the entrypoint
-(`gitconfig-check.sh`) refuses to start the container the same way, before any
-git. When the service starts, it drops each build template whose configure ran
-in another environment (waf's lock file records it); the template is rebuilt
-when next used.
+only root can write and the service user can read, in a directory of root's
+that only root can write: git would run as if a missing one were empty, or skip
+it as a missing include or an unreadable file, and lose the mappings without a
+word. Such a refusal, like a clean home that is not empty, is an infrastructure
+ERROR, and the entrypoint (`gitconfig-check.sh`) refuses to start the container
+the same way, before any git. When the service starts, it drops each build
+template whose configure ran in another environment (waf's lock file records
+it); the template is rebuilt when next used.
 
 Each test runs in a private user and mount namespace in which its copy is also
 mounted at its build template's path (`_copy_at_template` in
