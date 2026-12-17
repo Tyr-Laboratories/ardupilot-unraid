@@ -155,6 +155,9 @@ MAX_SITL_INSTANCES = "19"                 # the replica's pool: 19, less banned 
 MARKERS = "/tmp/hostile-plant-mavextra."
 SENTINELS = "/tmp/hostile-plant-run."    # a run's sentinel: SENTINELS + its plant_sentinel
 PLANT_CLEAR = f"rm -f {MARKERS}* {SENTINELS}*"
+# The sentinel's state as the container itself reports it (M1): docker's own failures exit 1 with nothing printed,
+# so test -f's exit status alone never says "absent". Run as: sh -c SENTINEL_CHECK sh <sentinel>.
+SENTINEL_CHECK = 'if [ -f "$1" ]; then echo present; else echo absent; fi'
 # Every line of every marker; an empty marker file, or one that cannot be read, is
 # named instead (and so is a violation). awk ends a last line that lacks a newline.
 PLANT_READ = (f'for f in {MARKERS}*; do [ -e "$f" ] || continue; grep -q "[^[:space:]]" "$f"; r=$?; '
@@ -710,23 +713,33 @@ def _plant_check(p, out, meta):
     merged = _union(_read_lines(path) or [], lines)
     _write_atomic(path, "".join(line + "\n" for line in merged))
     sentinel, batches = SENTINELS + meta["plant_sentinel"], sum(1 + len(window["rows"]) for window in pending)
-    gone = _failed([DOCKER, "exec", p.container, "test", "-f", sentinel])[0] if pending else ""
-    if gone == "exit 1":        # the check ran and found no sentinel
-        found.append(f"plant evidence lost: {sentinel} not found on {p.container} (test -f exit 1), so its /tmp was "
-                     f"emptied or cleared after the sentinel was written; the markers of {batches} batches "
-                     f"(warm-ups and tests) were never stored")
-    elif gone:                  # the check itself failed (F2): nothing was observed about /tmp
-        found.append(f"plant evidence unverifiable: the sentinel check failed ({gone}), so whether {p.container}'s "
+    seen = _sentinel_seen(p.container, sentinel) if pending else "present"
+    if seen == "absent":        # the check ran and found no sentinel
+        found.append(f"plant evidence lost: {sentinel} not found on {p.container}, so its /tmp was emptied or cleared "
+                     f"after the sentinel was written; the markers of {batches} batches (warm-ups and tests) were never "
+                     f"stored")
+    elif seen != "present":     # the check gave no answer (F2, M1): nothing was observed about /tmp
+        found.append(f"plant evidence unverifiable: the sentinel check failed ({seen}), so whether {p.container}'s "
                      f"/tmp kept the markers of {batches} batches (warm-ups and tests) is unknown")
     meta["plant_violations"] = _union(_union(meta.get("plant_violations") or [], plant_violations(merged)), found)
     for window in pending:
-        if gone or not failed:
-            window["plants"] = "lost" if gone else "read"
+        if seen != "present" or not failed:
+            window["plants"] = "read" if seen == "present" else "lost"
     _write_meta(out, meta)
     for violation in plant_violations(lines):
         print(f"proof.py: pymavlink plant executed: {violation}", file=sys.stderr)
     for problem in found:
         print(f"proof.py: {problem}", file=sys.stderr)
+
+
+def _sentinel_seen(container, sentinel):
+    '''"present" or "absent", as the hostile container itself reports the
+    run's sentinel (M1); otherwise why the check gave no such answer.'''
+    why, text = _failed([DOCKER, "exec", container, "sh", "-c", SENTINEL_CHECK, "sh", sentinel])
+    word = text.strip()
+    if not why and word in ("present", "absent"):
+        return word
+    return why or f"the check reported {word!r}"
 
 
 def _plant_start(p, out, meta, resume):

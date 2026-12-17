@@ -54,8 +54,9 @@ def read(path):
 
 def lost(batches):
     """The lost-evidence violation for this many unstored batches, as a regex."""
-    return (r"^plant evidence lost: /tmp/hostile-plant-run\.[0-9a-f]{32} not found on ap-build-hostile \(test -f "
-            rf"exit 1\), .*; the markers of {batches} batches \(warm-ups and tests\) were never stored$")
+    return (r"^plant evidence lost: /tmp/hostile-plant-run\.[0-9a-f]{32} not found on ap-build-hostile, so its /tmp was "
+            rf"emptied or cleared after the sentinel was written; the markers of {batches} batches \(warm-ups and tests\) "
+            r"were never stored$")
 
 
 UNVERIFIABLE = ("plant evidence unverifiable: the sentinel check failed ({}), so whether ap-build-hostile's /tmp kept "
@@ -261,12 +262,12 @@ class FakeHost:
         if args[0] == "touch" and len(args) == 2 and args[1].startswith(proof.SENTINELS):
             self.sentinels.setdefault(container, set()).add(args[1])
             return self.done()
-        if args[:2] == ["test", "-f"]:
+        if args[:4] == ["sh", "-c", proof.SENTINEL_CHECK, "sh"] and len(args) == 5:
             if isinstance(self.sentinel_fails, BaseException):
                 raise self.sentinel_fails
             if self.sentinel_fails is not None:
                 return self.done(self.sentinel_fails)
-            return self.done(0 if args[2] in self.sentinels.get(container, set()) else 1)
+            return self.done(0, "present\n" if args[4] in self.sentinels.get(container, set()) else "absent\n")
         if args[:2] == ["test", "-x"]:
             return self.done(0 if args[2] in self.templates else 1)
         raise AssertionError(f"unexpected docker command: {cmd}")
@@ -1225,12 +1226,18 @@ class RunTest(unittest.TestCase):
         # error raised, or docker's own exit status) records that it failed. Either is a violation: the window is
         # not counted clean, and the run exits 1
         argv = self.hostile_a_then_b()
+        # M1: the check itself says present or absent; docker's own failures exit 1 with nothing printed, so its
+        # exit status alone never decides "absent"
         for name, setup, expected in (
                 ("not found", lambda: self.host.wipe_on.add(B), lost(3)),
                 ("raised", lambda: setattr(self.host, "sentinel_fails", OSError("fork failed")),
                  "^" + re.escape(UNVERIFIABLE.format("OSError: fork failed", 3)) + "$"),
                 ("docker failed", lambda: setattr(self.host, "sentinel_fails", 125),
-                 "^" + re.escape(UNVERIFIABLE.format("exit 125", 3)) + "$")):
+                 "^" + re.escape(UNVERIFIABLE.format("exit 125", 3)) + "$"),
+                ("docker exit 1, nothing printed", lambda: setattr(self.host, "sentinel_fails", 1),
+                 "^" + re.escape(UNVERIFIABLE.format("exit 1", 3)) + "$"),
+                ("exit 0, no word", lambda: setattr(self.host, "sentinel_fails", 0),
+                 "^" + re.escape(UNVERIFIABLE.format("the check reported ''", 3)) + "$")):
             with self.subTest(name):
                 self.host.wipe_on, self.host.sentinel_fails = set(), None
                 setup()
@@ -1240,6 +1247,11 @@ class RunTest(unittest.TestCase):
                 self.assertEqual(len(violations), 1, violations)
                 self.assertRegex(violations[0], expected)
                 self.assertEqual([w["plants"] for w in meta_of(out)["windows"]], ["lost"])
+        # and present: the window's markers are stored, and the run passes
+        self.host.wipe_on, self.host.sentinel_fails = set(), None
+        out = self.out("present")
+        self.assertEqual(self.main(argv(out)), 0)
+        self.assertEqual((meta_of(out)["plant_violations"], [w["plants"] for w in meta_of(out)["windows"]]), ([], ["read"]))
 
     def test_plant_evidence_kept(self):
         # N1: a correct run is never refused. The markers were stored, then the container restarted: the
