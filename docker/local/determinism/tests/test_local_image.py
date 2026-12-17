@@ -17,8 +17,9 @@ LOCAL = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__
 GITCONFIG = "/etc/ardupilot/gitconfig"
 ROOT_FILE = "/etc/passwd"       # a regular file of root's, here and in the image
 IMAGE = "ap-build-local:latest"
-# git as a command word: not part of a path (.git, ardupilot.git) or of a name (ap_git, gitconfig-check.sh)
-GIT = re.compile(r"(?<![\w./-])git(?![\w./-])")
+# git named as a command, by absolute path (/usr/bin/git) or as git-<command> (git-config) too; not .git,
+# ardupilot.git, ap_git, gitconfig or github
+GIT = re.compile(r"(?<![\w.-])git(?![\w.])")
 
 
 def read(path):
@@ -65,6 +66,13 @@ printf '[url "file:///tmp/stores/"]\n\tinsteadOf = https://github.com/jack7169/\
 printf '[user]\n\tname = no include here\n' > /tmp/home/.gitconfig
 set +e
 '''
+
+
+def git_outside(script, name):
+    '''the lines of a shell script, outside function name's body, that name
+    git as a command'''
+    allowed = [line for line in function(script, name).splitlines() if GIT.search(line)]
+    return [line for line in commands(script) if GIT.search(line) and line not in allowed]
 
 
 def function(script, name):
@@ -140,9 +148,15 @@ class LocalImageTest(unittest.TestCase):
         entrypoint = read(os.path.join(LOCAL, "entrypoint.sh"))
         body = function(entrypoint, "ap_git")
         self.assertTrue(body.strip().startswith("gosu ardupilot "), body)
-        gits = [line for line in commands(entrypoint) if GIT.search(line)]
-        self.assertEqual(gits, [line for line in body.splitlines() if GIT.search(line)])
+        self.assertEqual(git_outside(entrypoint, "ap_git"), [])
         self.assertGreaterEqual(len(re.findall(r"\bap_git\b", entrypoint)), 8)
+        # fix round 2: the scan sees git however a line names it, by absolute path or as git-<command> too: each line,
+        # added to the entrypoint to run as root, is the one it reports
+        for line in ('        u=$(/usr/bin/git config --file "$cfg" remote.origin.url 2>/dev/null) || continue',
+                     '/usr/lib/git-core/git-config --file "$cfg" remote.origin.url', 'git-config --list', 'git config --list'):
+            with self.subTest(line=line):
+                scratch = entrypoint.replace('\nexec "$@"', f'\n{line}\nexec "$@"')
+                self.assertEqual(git_outside(scratch, "ap_git"), [line])
 
     def test_entrypoint_git_loads_gitconfig(self):
         # WP8 hostile fix, follow-up 2: ap_git reads GITCONFIG as its system config, so the entrypoint's git rewrites a
