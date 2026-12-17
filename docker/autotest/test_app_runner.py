@@ -304,13 +304,14 @@ class TestRunner(unittest.TestCase):
 
     def test_namespace_kill_is_per_test(self):
         '''two tests from one template at once, each with such an escapee: the
-        first test's end kills only its own; the second's dies when it ends'''
+        first test's end kills only its own; the second's dies when it ends.
+        The first test ends only once the second's escapee exists (M1).'''
         tmp = self.tmpdir()
         template = tmp / "build_templates" / "bld-0-plane"
         template.mkdir(parents=True)
         release = tmp / "release"
         wts = {}
-        for test_id, waits in (("plane-1", None), ("plane-2", str(release))):
+        for test_id, waits in (("plane-1", str(tmp / "worktrees" / "plane-2" / "pids")), ("plane-2", str(release))):
             wt = wts[test_id] = tmp / "worktrees" / test_id
             (wt / "Tools" / "autotest").mkdir(parents=True)
             (wt / "Tools" / "autotest" / "autotest.py").write_text(ESCAPEE_AUTOTEST % {"release": waits})
