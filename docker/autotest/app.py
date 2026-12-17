@@ -199,10 +199,14 @@ async def startup():
                 shutil.rmtree(item, ignore_errors=True)
                 logger.info(f"Cleaned up test copy: {item.name}")
 
-    # 3. Reload build templates from disk into cache
+    # 3. Reload build templates from disk into cache, but drop those
+    # configured with submodule updates (R3), which are rebuilt when used
     if BUILD_TEMPLATES_DIR.exists():
         for item in BUILD_TEMPLATES_DIR.iterdir():
-            if item.is_dir() and item.name.startswith("bld-"):
+            if item.is_dir() and item.name.startswith("bld-") and not _submodule_updates_off(item):
+                shutil.rmtree(item, ignore_errors=True)
+                logger.info(f"Dropped build template {item.name}: not configured with --no-submodule-update")
+            elif item.is_dir() and item.name.startswith("bld-"):
                 # Dir name: bld-<16char_key>-<vehicle>
                 # Extract key: everything between first and last hyphen-segment
                 parts = item.name.split("-")
@@ -877,6 +881,16 @@ def build_target(vehicle: str) -> str:
     return _VEHICLE_BUILD_TARGETS.get(vehicle, vehicle)
 
 
+def _submodule_updates_off(template: Path) -> bool:
+    """Whether the build template was configured with --no-submodule-update
+    (its build/c4che says so); False when it cannot tell."""
+    try:
+        cache = (template / "build" / "c4che" / "sitl_cache.py").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    return re.search(r"^SUBMODULE_UPDATE = False$", cache, re.M) is not None
+
+
 def build_cache_key(commit: str, vehicle: str,
                     waf_configure_args: list[str],
                     waf_build_args: list[str]) -> str:
@@ -946,8 +960,11 @@ async def get_or_create_build_template(
     if rc != 0:
         raise RuntimeError(f"Failed to copy source template: {out}")
 
-    # Configure
-    configure_cmd = ["python3", "./waf", "configure", "--board", "sitl"]
+    # Configure. R3: without submodule updates, as every submodule is
+    # already checked out (get_or_create_template): with them, every waf
+    # build in a test's copy runs waf's git_submodule tasks, git submodule
+    # status (and update) on the git metadata all copies of the commit share
+    configure_cmd = ["python3", "./waf", "configure", "--board", "sitl", "--no-submodule-update"]
     configure_cmd.extend(waf_configure_args)
     if log_cb:
         log_cb(f"=== Configure: {' '.join(configure_cmd)} ===\n")

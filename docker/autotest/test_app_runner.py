@@ -503,6 +503,46 @@ class TestRunner(unittest.TestCase):
         asyncio.run(app.startup())
         self.assertEqual(sorted(os.listdir(worktrees)), [])
 
+    def test_template_configured_without_submodule_updates(self):
+        '''a build template is configured with --no-submodule-update, so no
+        waf build in a test's copy runs git on the git metadata every copy of
+        the commit shares (R3)'''
+        tmp = self.tmpdir()
+        commands = []
+
+        async def run_cmd(cmd, *args, **kwargs):
+            commands.append(cmd)
+            return 0, ""
+        self.set_app("run_cmd", run_cmd)
+        self.set_app("BUILD_TEMPLATES_DIR", tmp / "build_templates")
+        self.set_app("build_cache", {})
+        self.set_app("_build_failures", {})
+        asyncio.run(app.get_or_create_build_template(COMMIT, "Plane", [], [], tmp / "templates" / "tpl-0"))
+        self.assertIn(["python3", "./waf", "configure", "--board", "sitl", "--no-submodule-update"], commands)
+
+    def test_startup_drops_templates_with_submodule_updates(self):
+        '''the service drops the build templates configured with submodule
+        updates, and any it cannot tell, when it starts: their copies' waf
+        builds would run git on the shared metadata (R3)'''
+        tmp = self.tmpdir()
+        for name in ("worktrees", "results"):
+            (tmp / name).mkdir()
+        templates = {"bld-1111111111111111-plane": "SUBMODULE_UPDATE = True\n",
+                     "bld-2222222222222222-plane": "SUBMODULE_UPDATE = False\n",
+                     "bld-3333333333333333-plane": None}
+        for name, cache in templates.items():
+            c4che = tmp / "build_templates" / name / "build" / "c4che"
+            c4che.mkdir(parents=True)
+            if cache is not None:
+                (c4che / "sitl_cache.py").write_text(f"BOARD = 'sitl'\n{cache}")
+        for name, value in (("WORKTREES_DIR", tmp / "worktrees"), ("RESULTS_DIR", tmp / "results"),
+                            ("BUILD_TEMPLATES_DIR", tmp / "build_templates"), ("ARDUPILOT_DIR", tmp / "no-repo"),
+                            ("tests", {}), ("build_cache", {}), ("template_cache", {})):
+            self.set_app(name, value)
+        asyncio.run(app.startup())
+        self.assertEqual(sorted(app.build_cache), ["2222222222222222"])
+        self.assertEqual(os.listdir(tmp / "build_templates"), ["bld-2222222222222222-plane"])
+
     def test_namespace_failure_names_step(self):
         '''a step of the test's namespace fails: the test never starts, is an
         ERROR (not a verdict), and its log names the step and its errno (R1).
