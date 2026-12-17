@@ -9,6 +9,7 @@ and flake8 run goes through `devbox.sh`.
 | Variable | Default |
 |---|---|
 | `DETFIX_WORKTREE` | `/Users/jforbes/Documents/Development.nosync/ardupilot-starnav-extpos/.claude/worktrees/determinism-fix` |
+| `DETFIX_BUILD_VOLUME` | `detfix-build`, for the default `DETFIX_WORKTREE` only (see devbox.sh) |
 | `DETFIX_RUNS` | `/Users/jforbes/Documents/Development.nosync/detfix-proof` |
 | `DETFIX_DESK` | `/Users/jforbes/Desktop/determinism-fix` |
 
@@ -40,9 +41,10 @@ devbox.sh [--network] <cmd...>
 Runs the command with `bash -lc`, as user `ardupilot` (uid 999), in a throwaway
 container from `ap-build-local:latest`, with the worktree read-write at `/src`
 (the working directory), its common git dir read-only at its host path, the
-named volume `detfix-build` at `/src/build`, and no network unless `--network`
-is given. `PYTHONDONTWRITEBYTECODE=1` and `PYTEST_ADDOPTS="-p no:cacheprovider"`
-keep bytecode and pytest caches out of the worktree. The exit status is the
+named volume `$DETFIX_BUILD_VOLUME` at `/src/build` (by default `detfix-build`;
+see "Build volume" below), and no network unless `--network` is given.
+`PYTHONDONTWRITEBYTECODE=1` and `PYTEST_ADDOPTS="-p no:cacheprovider"` keep
+bytecode and pytest caches out of the worktree. The exit status is the
 command's.
 
 ```sh
@@ -56,6 +58,10 @@ $DET/devbox.sh python3 -m pytest -q Tools/autotest/unittest/<file>.py
 - **Build volume (RT-180).** Set `DETFIX_BUILD_VOLUME` to give each worktree its
   own build volume (`detfix-build-<unit>`), so parallel builds never share
   `build/`; `gtests.sh` passes it through because it execs `devbox.sh`.
+  devbox exits 2, before starting anything, on a name that does not match
+  `^[A-Za-z0-9][A-Za-z0-9_.-]*$` (a path would be bind-mounted), and on a
+  `DETFIX_WORKTREE` other than the default while `DETFIX_BUILD_VOLUME` is
+  unset or empty, so two worktrees never share `detfix-build`.
 - **Quoting (H8).** devbox joins its arguments with spaces and `bash -lc`
   parses the result again. Pass one quoted command string whenever an argument
   contains spaces: `$DET/devbox.sh 'python3 -m pytest -q -k "not panic" <file>'`.
