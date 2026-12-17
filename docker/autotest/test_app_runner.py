@@ -14,6 +14,8 @@ docker run --rm --init --cap-add SYS_ADMIN --user ardupilot --tmpfs /tmp:rw,exec
     --entrypoint python3 -v "$PWD/docker/autotest:/t:ro" -w /t ap-build-local:latest -m unittest test_app_runner
 '''
 import asyncio
+import ctypes
+import errno
 import json
 import os
 import shutil
@@ -21,6 +23,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
 
@@ -346,28 +349,47 @@ class TestRunner(unittest.TestCase):
                 self.assertEqual(os.listdir(tmp / "worktrees" / test_id / "build"), [test_id])
         self.assertEqual(self.snapshot(template), before)
 
-    def test_copy_not_at_template_is_error(self):
-        '''the copy cannot be put at the template's path (here the template is
-        gone): the test never starts, and is an ERROR, not a verdict'''
-        tmp = self.tmpdir()
-        gone = tmp / "build_templates" / "bld-gone-plane"
-        wt = tmp / "worktrees" / "plane-1"
-        (wt / "Tools" / "autotest").mkdir(parents=True)
-        (wt / "Tools" / "autotest" / "autotest.py").write_text('open("ran", "w").close()\n')
+    def test_namespace_failure_names_step(self):
+        '''a step of the test's namespace fails: the test never starts, is an
+        ERROR (not a verdict), and its log names the step and its errno (R1).
+        The bind fails for real (the template is gone); unshare is made to fail
+        with EPERM, as it does in a container without SYS_ADMIN.'''
+        real_cdll = ctypes.CDLL
 
-        async def copy(*args):
-            return wt
-        self.stub_service(tmp, gone, copy)
-        self.record("plane-1")
-        slots = app.sitl_instance_pool.qsize()
-        with self.assertLogs(app.logger, "ERROR"):
-            self.run_tests("plane-1")
-        test = app.tests["plane-1"]
-        self.assertEqual(test["state"], "ERROR")
-        self.assertIn(f"\nUnexpected error: cannot mount the test's copy at its build template's path {gone}: ",
-                      test["log"])
-        self.assertFalse((wt / "ran").exists())
-        self.assertEqual(app.sitl_instance_pool.qsize(), slots)
+        def failing_unshare_libc(*args, **kwargs):
+            def unshare(flags):
+                ctypes.set_errno(errno.EPERM)
+                return -1
+            return types.SimpleNamespace(unshare=unshare, mount=real_cdll(*args, **kwargs).mount)
+
+        cases = (("bind", "bld-gone-plane", real_cdll, "bind: [Errno 2] No such file or directory"),
+                 ("unshare", "bld-0-plane", failing_unshare_libc, "unshare: [Errno 1] Operation not permitted"))
+        for step, name, cdll, why in cases:
+            with self.subTest(step=step):
+                tmp = self.tmpdir()
+                template = tmp / "build_templates" / name
+                if step != "bind":
+                    template.mkdir(parents=True)
+                wt = tmp / "worktrees" / "plane-1"
+                (wt / "Tools" / "autotest").mkdir(parents=True)
+                (wt / "Tools" / "autotest" / "autotest.py").write_text('open("ran", "w").close()\n')
+
+                async def copy(*args):
+                    return wt
+                self.stub_service(tmp, template, copy)
+                self.record("plane-1")
+                self.addCleanup(setattr, ctypes, "CDLL", real_cdll)
+                ctypes.CDLL = cdll
+                slots = app.sitl_instance_pool.qsize()
+                with self.assertLogs(app.logger, "ERROR"):
+                    self.run_tests("plane-1")
+                ctypes.CDLL = real_cdll
+                test = app.tests["plane-1"]
+                self.assertEqual(test["state"], "ERROR")
+                self.assertIn(f"\nUnexpected error: cannot start the test in its own namespace, with its copy at "
+                              f"{template}: {why}\n", test["log"])
+                self.assertFalse((wt / "ran").exists())
+                self.assertEqual(app.sitl_instance_pool.qsize(), slots)
 
 
 if __name__ == "__main__":

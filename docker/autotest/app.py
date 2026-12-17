@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import time
 import traceback
@@ -319,38 +320,61 @@ _MS_REC = 0x4000
 _MS_PRIVATE = 0x40000
 
 
-def _copy_at_template(copy: Path, template: Path):
+def _copy_at_template(copy: Path, template: Path, report: socket.socket):
     """A preexec_fn that moves the test's process into a private user and mount
-    namespace in which copy is also mounted at template's path. It raises
-    OSError if it cannot, and then the test never starts."""
+    namespace in which copy is also mounted at template's path. If a step
+    fails, it sends "<step>: [Errno <n>] <reason>" on report, a datagram
+    socket, and raises, and then the test never starts: CPython replaces the
+    exception with a SubprocessError of its own, so report is how the service
+    learns which step failed."""
     libc = ctypes.CDLL(None, use_errno=True)
     unshare = libc.unshare
     unshare.argtypes = [ctypes.c_int]
     mount = libc.mount
     mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p]
     uid, gid = os.getuid(), os.getgid()
-    id_maps = ((b"/proc/self/setgroups", b"deny"),
-               (b"/proc/self/uid_map", b"%d %d 1" % (uid, uid)),
-               (b"/proc/self/gid_map", b"%d %d 1" % (gid, gid)))
+    id_maps = (("setgroups", b"/proc/self/setgroups", b"deny"),
+               ("uid_map", b"/proc/self/uid_map", b"%d %d 1" % (uid, uid)),
+               ("gid_map", b"/proc/self/gid_map", b"%d %d 1" % (gid, gid)))
     source, target = os.fsencode(copy), os.fsencode(template)
 
-    def check(rc: int, what: str):
+    def check(rc: int):
         if rc != 0:
             err = ctypes.get_errno()
-            raise OSError(err, f"{what}: {os.strerror(err)}")
+            raise OSError(err, os.strerror(err))
 
     def enter():
-        check(unshare(_CLONE_NEWUSER | _CLONE_NEWNS), "unshare")
-        for path, text in id_maps:
-            fd = os.open(path, os.O_WRONLY)
+        step = "unshare"
+        try:
+            check(unshare(_CLONE_NEWUSER | _CLONE_NEWNS))
+            for step, path, text in id_maps:
+                fd = os.open(path, os.O_WRONLY)
+                try:
+                    os.write(fd, text)
+                finally:
+                    os.close(fd)
+            # nothing mounted here propagates out of the namespace
+            step = "make-rprivate"
+            check(mount(b"none", b"/", None, _MS_REC | _MS_PRIVATE, None))
+            step = "bind"
+            check(mount(source, target, None, _MS_BIND, None))
+        except OSError as e:
             try:
-                os.write(fd, text)
-            finally:
-                os.close(fd)
-        # nothing mounted here propagates out of the namespace
-        check(mount(b"none", b"/", None, _MS_REC | _MS_PRIVATE, None), "make-rprivate")
-        check(mount(source, target, None, _MS_BIND, None), "bind")
+                report.send(f"{step}: [Errno {e.errno}] {e.strerror}".encode(errors="replace"))
+            except OSError:
+                pass
+            raise
     return enter
+
+
+def _received(sock: socket.socket) -> str:
+    """What the test's process sent on sock before it failed to start, if
+    anything (it has, as its exception reached the service after it sent)."""
+    sock.setblocking(False)
+    try:
+        return sock.recv(4096).decode(errors="replace")
+    except OSError:
+        return ""
 
 
 def _state_for_returncode(rc: int) -> str:
@@ -1232,31 +1256,38 @@ async def run_test_async(test_id: str, vehicle: str, test_target: str,
             run_env["SIM_LOCKSTEP"] = "1"
             run_env["SIM_LOCKSTEP_INSTANCE"] = str(instance_num)
 
-            # WP8a: the test's copy is also at its build template's path
-            enter_namespace = _copy_at_template(wt_path, build_tpl)
-
-            def preexec():
-                _worker_cpu_affinity()
-                enter_namespace()
-
-            # --speedup 100: belt-and-suspenders for branches without
-            # the SIM_DETERMINISTIC patch.  High enough that SITL never
-            # sleeps between frames.
+            # WP8a: the test's copy is also at its build template's path;
+            # the test's process reports on report_child why it could not
+            # start in that namespace
+            report, report_child = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
             try:
-                proc = await asyncio.create_subprocess_exec(
-                    "python3", "Tools/autotest/autotest.py",
-                    "--speedup", "100",
-                    test_target,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT,
-                    cwd=wt_path,
-                    env=run_env,
-                    preexec_fn=preexec,
-                    start_new_session=True,
-                )
-            except subprocess.SubprocessError as e:
-                raise RuntimeError(
-                    f"cannot mount the test's copy at its build template's path {build_tpl}: {e}") from e
+                enter_namespace = _copy_at_template(wt_path, build_tpl, report_child)
+
+                def preexec():
+                    _worker_cpu_affinity()
+                    enter_namespace()
+
+                # --speedup 100: belt-and-suspenders for branches without
+                # the SIM_DETERMINISTIC patch.  High enough that SITL never
+                # sleeps between frames.
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        "python3", "Tools/autotest/autotest.py",
+                        "--speedup", "100",
+                        test_target,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.STDOUT,
+                        cwd=wt_path,
+                        env=run_env,
+                        preexec_fn=preexec,
+                        start_new_session=True,
+                    )
+                except subprocess.SubprocessError as e:
+                    raise RuntimeError(f"cannot start the test in its own namespace, with its copy at "
+                                       f"{build_tpl}: {_received(report) or e}") from e
+            finally:
+                report_child.close()
+                report.close()
             test_info["process"] = proc
 
             line_count = 0
