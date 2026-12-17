@@ -12,6 +12,7 @@ import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import time
 import traceback
@@ -118,6 +119,12 @@ MAX_CACHED_TEMPLATES = 10
 build_cache: dict[str, dict] = {}
 BUILD_TEMPLATES_DIR = WORKDIR / "build_templates"
 MAX_CACHED_BUILDS = 10
+
+# WP8 hostile fix: the HOME of the processes that run the repository's code
+# for the service (_clean_env), and their git config, a file of the image that
+# only root writes (docker/local/Dockerfile)
+CLEAN_HOME = WORKDIR / "clean-home"
+CLEAN_GITCONFIG = "/etc/ardupilot/gitconfig"
 
 # Cache of failed build keys to avoid retrying broken builds.
 # Cleared on container restart. Key -> error message.
@@ -456,15 +463,60 @@ def _kill_test_processes(test_id: str, proc) -> None:
                 pass
 
 
+def _clean_env() -> dict[str, str]:
+    """WP8 hostile fix: the whole environment of every process that runs the
+    repository's code for the service (making a commit's templates: git's
+    checkouts, waf's configure and build, bytecode compilation; listing the
+    test suites), all but a test's autotest.py, which makes its own.
+    Constants, so nothing in the service's environment or its user's home
+    reaches that code. PATH finds python3, git and the compilers, without the
+    service's first entry (the shared repo's Tools/autotest, which its
+    PYTHONPATH names too); HOME is CLEAN_HOME, since pymavlink, which the
+    build imports through dronecan, loads $HOME/.pymavlink/mavextra.py;
+    PYTHONNOUSERSITE keeps user site-packages out wherever HOME is; LANG and
+    LC_ALL make Python read and write UTF-8 text; GIT_CONFIG_GLOBAL is the git
+    config the submodule step needs (RT-150's URL rewrites, and
+    safe.directory and protocol.file.allow for the local module stores)."""
+    return {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "HOME": str(CLEAN_HOME),
+        "PYTHONNOUSERSITE": "1",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "GIT_CONFIG_GLOBAL": CLEAN_GITCONFIG,
+    }
+
+
+def _make_clean_home():
+    """Make CLEAN_HOME if it is missing, require an empty directory (not a
+    link) of the service's own, and leave it read-only (mode 0500), so that
+    nothing but the service can write in it. A file found in it is an error,
+    never cleared: something put it there."""
+    CLEAN_HOME.mkdir(mode=0o500, parents=True, exist_ok=True)
+    found = CLEAN_HOME.lstat()
+    if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.getuid():
+        raise RuntimeError(f"{CLEAN_HOME}, the HOME of the repository's code, is not a directory of the service's own")
+    CLEAN_HOME.chmod(0o500)
+    names = sorted(os.listdir(CLEAN_HOME))
+    if names:
+        raise RuntimeError(f"{CLEAN_HOME}, the HOME of the repository's code, is not empty: {', '.join(names)}")
+
+
 async def run_cmd(cmd: list[str], cwd: str | Path | None = None,
                   timeout: int = 300, log_cb=None,
-                  preexec_fn=None) -> tuple[int, str]:
+                  preexec_fn=None, clean: bool = False) -> tuple[int, str]:
+    # clean: run cmd in _clean_env() (making a commit's templates, listing the test suites)
+    env = None
+    if clean:
+        _make_clean_home()
+        env = _clean_env()
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
         cwd=cwd,
         preexec_fn=preexec_fn,
+        env=env,
     )
     try:
         if log_cb:
@@ -663,16 +715,16 @@ async def get_or_create_template(commit: str, log_cb=None) -> Path:
     if evict_entry:
         await run_cmd(
             ["git", "worktree", "unlock", str(evict_entry["path"])],
-            cwd=ARDUPILOT_DIR, timeout=10,
+            cwd=ARDUPILOT_DIR, timeout=10, clean=True,
         )
         rc, _ = await run_cmd(
             ["git", "worktree", "remove", "--force", str(evict_entry["path"])],
-            cwd=ARDUPILOT_DIR, timeout=60,
+            cwd=ARDUPILOT_DIR, timeout=60, clean=True,
         )
         if rc != 0:
             loop = asyncio.get_event_loop()
             await loop.run_in_executor(None, shutil.rmtree, evict_entry["path"], True)
-        await run_cmd(["git", "worktree", "prune"], cwd=ARDUPILOT_DIR)
+        await run_cmd(["git", "worktree", "prune"], cwd=ARDUPILOT_DIR, clean=True)
 
     # Create template worktree
     tpl_path = TEMPLATES_DIR / f"tpl-{commit[:12]}"
@@ -683,15 +735,15 @@ async def get_or_create_template(commit: str, log_cb=None) -> Path:
     # Unlock any stale lock and prune missing worktrees before creating
     await run_cmd(
         ["git", "worktree", "unlock", str(tpl_path)],
-        cwd=ARDUPILOT_DIR, timeout=10,
+        cwd=ARDUPILOT_DIR, timeout=10, clean=True,
     )
-    await run_cmd(["git", "worktree", "prune"], cwd=ARDUPILOT_DIR, timeout=30)
+    await run_cmd(["git", "worktree", "prune"], cwd=ARDUPILOT_DIR, timeout=30, clean=True)
 
     if log_cb:
         log_cb(f"  Creating worktree at {tpl_path.name}...\n")
     rc, out = await run_cmd(
         ["git", "worktree", "add", "--force", "--detach", str(tpl_path), commit],
-        cwd=ARDUPILOT_DIR, timeout=120, log_cb=log_cb,
+        cwd=ARDUPILOT_DIR, timeout=120, log_cb=log_cb, clean=True,
     )
     if rc != 0:
         raise RuntimeError(f"Failed to create template worktree: {out}")
@@ -721,7 +773,7 @@ async def get_or_create_template(commit: str, log_cb=None) -> Path:
         modules_dest = actual_gitdir / "modules"
         rc, out = await run_cmd(
             ["cp", "-a", "--reflink=auto", str(main_modules), str(modules_dest)],
-            timeout=120, log_cb=log_cb,
+            timeout=120, log_cb=log_cb, clean=True,
         )
         if rc != 0:
             logger.warning(f"Failed to copy modules, falling back to remote fetch: {out}")
@@ -730,7 +782,7 @@ async def get_or_create_template(commit: str, log_cb=None) -> Path:
             log_cb(f"  Initializing submodule working trees...\n")
         rc, out = await run_cmd(
             ["git", "submodule", "update", "--init", "--recursive"],
-            cwd=tpl_path, timeout=300, log_cb=log_cb,
+            cwd=tpl_path, timeout=300, log_cb=log_cb, clean=True,
         )
     else:
         # Fallback: no cached modules, fetch from remote
@@ -740,7 +792,7 @@ async def get_or_create_template(commit: str, log_cb=None) -> Path:
         rc, out = await run_cmd(
             ["git", "submodule", "update", "--init", "--recursive",
              "--depth", "1", f"--jobs={cpu_count}"],
-            cwd=tpl_path, timeout=300, log_cb=log_cb,
+            cwd=tpl_path, timeout=300, log_cb=log_cb, clean=True,
         )
     if rc != 0:
         logger.warning(f"Submodule update issue for template {commit[:12]}: {out}")
@@ -748,7 +800,7 @@ async def get_or_create_template(commit: str, log_cb=None) -> Path:
     # Lock the template so it's not accidentally pruned
     await run_cmd(
         ["git", "worktree", "lock", str(tpl_path)],
-        cwd=ARDUPILOT_DIR, timeout=10,
+        cwd=ARDUPILOT_DIR, timeout=10, clean=True,
     )
 
     async with _template_cache_guard:
@@ -958,7 +1010,7 @@ async def get_or_create_build_template(
         log_cb(f"Copying source template to build dir...\n")
     rc, out = await run_cmd(
         ["cp", "-a", "--reflink=auto", str(source_template), str(bld_path)],
-        timeout=300,
+        timeout=300, clean=True,
     )
     if rc != 0:
         raise RuntimeError(f"Failed to copy source template: {out}")
@@ -973,7 +1025,7 @@ async def get_or_create_build_template(
         log_cb(f"=== Configure: {' '.join(configure_cmd)} ===\n")
 
     rc, out = await run_cmd(configure_cmd, cwd=bld_path, timeout=120,
-                            log_cb=log_cb)
+                            log_cb=log_cb, clean=True)
     if rc != 0:
         loop = asyncio.get_event_loop()
         await loop.run_in_executor(None, shutil.rmtree, bld_path, True)
@@ -990,7 +1042,7 @@ async def get_or_create_build_template(
         log_cb(f"=== Build: {' '.join(build_cmd)} ===\n")
 
     rc, out = await run_cmd(build_cmd, cwd=bld_path, timeout=600,
-                            log_cb=log_cb, preexec_fn=_worker_cpu_affinity)
+                            log_cb=log_cb, preexec_fn=_worker_cpu_affinity, clean=True)
     if rc != 0:
         loop = asyncio.get_event_loop()
         await loop.run_in_executor(None, shutil.rmtree, bld_path, True)
@@ -1012,7 +1064,7 @@ async def get_or_create_build_template(
     await run_cmd(
         ["python3", "-m", "compileall", "-q", "-j", "4",
          "Tools/autotest", "libraries/AP_HAL_SITL"],
-        cwd=bld_path, timeout=60, log_cb=log_cb,
+        cwd=bld_path, timeout=60, log_cb=log_cb, clean=True,
     )
 
     async with _build_cache_guard:
@@ -1513,7 +1565,7 @@ async def list_test_vehicles():
         return {"vehicles": []}
     rc, out = await run_cmd(
         ["python3", "Tools/autotest/autotest.py", "--list-vehicles-test"],
-        cwd=ARDUPILOT_DIR, timeout=30,
+        cwd=ARDUPILOT_DIR, timeout=30, clean=True,
     )
     if rc != 0:
         return {"vehicles": []}
@@ -1551,7 +1603,7 @@ async def _get_subtests(vehicle: str) -> list[str]:
         return []
     rc, out = await run_cmd(
         ["python3", "-c", _LIST_SUBTESTS_SNIPPET, vehicle],
-        cwd=ARDUPILOT_DIR, timeout=30,
+        cwd=ARDUPILOT_DIR, timeout=30, clean=True,
     )
     if rc != 0:
         return []
@@ -1578,7 +1630,7 @@ async def list_test_suites():
         return {"suites": []}
     rc, out = await run_cmd(
         ["python3", "Tools/autotest/autotest.py", "--list"],
-        cwd=ARDUPILOT_DIR, timeout=30,
+        cwd=ARDUPILOT_DIR, timeout=30, clean=True,
     )
     if rc != 0:
         return {"suites": []}

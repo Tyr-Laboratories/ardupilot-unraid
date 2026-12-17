@@ -1,8 +1,10 @@
 # AP_FLAKE8_CLEAN
 '''
 Unit tests for the autotest service's test runner: the exit-code mapping, the
-clean-up of a test's processes however it ends (RT-174), and the test's copy
-at its build template's path, so that waf builds in it (WP8a).
+clean-up of a test's processes however it ends (RT-174), the test's copy at
+its build template's path, so that waf builds in it (WP8a), and the clean
+environment of the processes that run the repository's code for the service
+(WP8 hostile fix).
 
 Run them from the repository root with the image's python3, which has the
 service's dependencies, as the service's user, under an init that reaps
@@ -20,12 +22,15 @@ import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
+import sys
 import tempfile
 import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import app
 
@@ -108,6 +113,67 @@ while RELEASE and not os.path.exists(RELEASE) and time.monotonic() < deadline:
 # Appended, it prints a line over asyncio's 64 KiB StreamReader limit instead
 # of exiting, so the runner's readline() raises ValueError.
 OVERLONG_LINE = 'sys.stdout.write("x" * 70000 + "\\n")\nsys.stdout.flush()\ntime.sleep(300)\n'
+
+# The whole environment of the processes that run the repository's code for
+# the service, HOME (its clean home) aside (WP8 hostile fix)
+CLEAN_ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "PYTHONNOUSERSITE": "1",
+             "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "GIT_CONFIG_GLOBAL": "/etc/ardupilot/gitconfig"}
+# Stands in for waf at a commit: records the environment it runs in, then
+# imports dronecan, as DroneCAN's DSDL compiler does in a build. dronecan
+# imports pymavlink, whose mavexpression loads $HOME/.pymavlink/mavextra.py.
+RECORDING_WAF = '''\
+import json
+import os
+import sys
+
+with open(os.path.join(%(records)r, "waf-" + sys.argv[1] + ".json"), "w") as f:
+    json.dump(dict(os.environ), f)
+import dronecan  # noqa: E402,F401
+'''
+# A post-checkout hook: records the directory and environment of a checkout
+RECORDING_HOOK = '''\
+#!/usr/bin/python3
+import json
+import os
+
+with open(os.path.join(%(records)r, "git-%%d.json" %% os.getpid()), "w") as f:
+    json.dump({"cwd": os.getcwd(), "environ": dict(os.environ)}, f)
+'''
+# A user's pymavlink extension, planted in the service user's home: leaves a
+# marker naming the program that loaded it
+PLANTED_MAVEXTRA = '''\
+import sys
+
+with open(%(marker)r, "a") as f:
+    f.write(repr(sys.argv) + "\\n")
+'''
+# Stand in for Tools/autotest for the service's suite listing: autotest.py
+# imports pymavlink, as the real one does, and has one suite with one test
+LISTING_AUTOTEST = '''\
+import sys
+
+from pymavlink import mavutil  # noqa: F401
+from vehicle_test_suite import Test
+
+
+class Plane:
+    def __init__(self, *args):
+        pass
+
+    def tests(self):
+        return [Test("Fake")]
+
+
+tester_class_map = {"test.Plane": Plane}
+
+if __name__ == "__main__":
+    print("Plane" if "--list-vehicles-test" in sys.argv else "test.Plane")
+'''
+LISTING_VEHICLE_TEST_SUITE = '''\
+class Test:
+    def __init__(self, name):
+        self.name = name
+'''
 
 
 class TestRunner(unittest.TestCase):
@@ -608,6 +674,158 @@ class TestRunner(unittest.TestCase):
                               f"{template}: {why}\n", test["log"])
                 self.assertFalse((wt / "ran").exists())
                 self.assertEqual(app.sitl_instance_pool.qsize(), slots)
+
+    def service_environment(self, tmp):
+        '''the service's environment as on the hostile replica: its user's
+        home holds a planted ~/.pymavlink/mavextra.py, and variables point
+        Python and pymavlink at other files. Returns the plant's marker file
+        and the variables.'''
+        home = tmp / "service-home"
+        (home / ".pymavlink").mkdir(parents=True)
+        marker = tmp / "plant-markers"
+        (home / ".pymavlink" / "mavextra.py").write_text(PLANTED_MAVEXTRA % {"marker": str(marker)})
+        variables = {"HOME": str(home), "PYTHONPATH": str(tmp / "shared" / "Tools" / "autotest"),
+                     "PYTHONSTARTUP": str(home / ".pythonrc.py"), "MAVLINK_DIALECT": "common",
+                     "XDG_CONFIG_HOME": str(home / ".config"), "XDG_CACHE_HOME": str(home / ".cache")}
+        environment = mock.patch.dict(os.environ, variables)
+        environment.start()
+        self.addCleanup(environment.stop)
+        return marker, variables
+
+    def commit_repo(self, tmp, records):
+        '''the service's shared repository: one commit, whose waf is
+        RECORDING_WAF, with the suite listing's Tools/autotest stand-ins and
+        a submodule whose store is in the repository's .git/modules, as the
+        replica's are. The repository's post-checkout hook and the submodule
+        store's are RECORDING_HOOK. Returns the repository and the commit.'''
+        git = ["git", "-c", "user.name=test", "-c", "user.email=test@example.com",
+               "-c", "protocol.file.allow=always", "-c", "init.defaultBranch=main"]
+
+        def run(cwd, *args):
+            return subprocess.run(git + list(args), cwd=cwd, check=True, capture_output=True, text=True).stdout
+
+        sub, repo = tmp / "sub", tmp / "repo"
+        for path in (sub, repo):
+            path.mkdir()
+            run(path, "init", "-q")
+        (sub / "file").write_text("sub")
+        run(sub, "add", "file")
+        run(sub, "commit", "-qm", "sub")
+        (repo / "Tools" / "autotest").mkdir(parents=True)
+        (repo / "waf").write_text(RECORDING_WAF % {"records": str(records)})
+        (repo / "Tools" / "autotest" / "autotest.py").write_text(LISTING_AUTOTEST)
+        (repo / "Tools" / "autotest" / "vehicle_test_suite.py").write_text(LISTING_VEHICLE_TEST_SUITE)
+        run(repo, "add", ".")
+        run(repo, "submodule", "add", "-q", str(sub), "modules/sub")
+        run(repo, "commit", "-qm", "repo")
+        for hooks in (repo / ".git" / "hooks", repo / ".git" / "modules" / "modules" / "sub" / "hooks"):
+            (hooks / "post-checkout").write_text(RECORDING_HOOK % {"records": str(records)})
+            (hooks / "post-checkout").chmod(0o755)
+        return repo, run(repo, "rev-parse", "HEAD").strip()
+
+    def record_started(self):
+        '''every process the service starts from now until the test ends, as
+        (command, the environment it is given; None: the service's own)'''
+        started = []
+        real = asyncio.create_subprocess_exec
+
+        async def recording(*cmd, **kwargs):
+            started.append((list(cmd), kwargs.get("env")))
+            return await real(*cmd, **kwargs)
+        self.addCleanup(setattr, asyncio, "create_subprocess_exec", real)
+        asyncio.create_subprocess_exec = recording
+        return started
+
+    def build_commit(self, tmp):
+        '''in the service_environment, the service makes commit_repo's
+        commit's source template, then its build template for Plane. Returns
+        the source template, the records of its processes (name: what it
+        recorded), the processes the service started, the plant's marker, and
+        the service's variables.'''
+        records = tmp / "records"
+        for path in (records, tmp / "templates", tmp / "build_templates"):   # as ensure_repo makes them
+            path.mkdir()
+        repo, commit = self.commit_repo(tmp, records)
+        marker, variables = self.service_environment(tmp)
+        for name, value in (("ARDUPILOT_DIR", repo), ("TEMPLATES_DIR", tmp / "templates"),
+                            ("BUILD_TEMPLATES_DIR", tmp / "build_templates"), ("CLEAN_HOME", tmp / "clean-home"),
+                            ("template_cache", {}), ("build_cache", {}), ("_build_failures", {})):
+            self.set_app(name, value)
+        started = self.record_started()
+
+        async def build():
+            template = await app.get_or_create_template(commit)
+            await app.get_or_create_build_template(commit, "Plane", [], [], template)
+            return template
+        template = asyncio.run(build())
+        seen = {path.name: json.loads(path.read_text()) for path in records.iterdir()}
+        return template, seen, started, marker, variables
+
+    def test_build_processes_see_clean_environment(self):
+        '''the processes that make a commit's templates see the clean
+        environment: git's checkouts (the template's, its submodule's) and
+        waf's configure and build see the clean home as HOME and
+        PYTHONNOUSERSITE=1, and none of the service's variables. Every process
+        the service starts for them is given exactly that environment. The
+        clean home is the service's own, read-only and still empty (WP8
+        hostile fix).'''
+        tmp = self.tmpdir()
+        template, seen, started, marker, variables = self.build_commit(tmp)
+        home = str(tmp / "clean-home")
+        checkouts = {record["cwd"]: record["environ"] for name, record in seen.items() if name.startswith("git-")}
+        self.assertEqual(sorted(checkouts), [str(template), str(template / "modules" / "sub")])
+        processes = dict(checkouts, configure=seen["waf-configure.json"], build=seen["waf-plane.json"])
+        for process, environ in processes.items():
+            with self.subTest(process=process):
+                self.assertEqual((environ.get("HOME"), environ.get("PYTHONNOUSERSITE")), (home, "1"))
+                self.assertEqual(sorted(set(environ) & set(variables) - {"HOME"}), [])
+        for process in ("configure", "build"):
+            self.assertEqual(processes[process], dict(CLEAN_ENV, HOME=home))
+        self.assertEqual([cmd for cmd, env in started if env != dict(CLEAN_ENV, HOME=home)], [])
+        self.assertIn(["python3", "-m", "compileall", "-q", "-j", "4", "Tools/autotest", "libraries/AP_HAL_SITL"],
+                      [cmd for cmd, env in started])
+        mode = os.lstat(home)
+        self.assertEqual((stat.S_ISDIR(mode.st_mode), mode.st_uid, stat.S_IMODE(mode.st_mode), os.listdir(home)),
+                         (True, os.getuid(), 0o500, []))
+
+    @staticmethod
+    def markers(marker):
+        '''the programs that loaded the plant, one per line'''
+        return marker.read_text() if marker.exists() else ""
+
+    def test_build_does_not_import_home_plant(self):
+        '''a ~/.pymavlink/mavextra.py planted in the service user's home is
+        not imported by a commit's build, whose waf imports dronecan and so
+        pymavlink, which loads it from $HOME. The plant is live: a process in
+        the service's environment that imports dronecan loads it (WP8 hostile
+        fix).'''
+        tmp = self.tmpdir()
+        template, seen, started, marker, variables = self.build_commit(tmp)
+        self.assertEqual(sorted(name for name in seen if name.startswith("waf-")),
+                         ["waf-configure.json", "waf-plane.json"])
+        self.assertEqual(self.markers(marker), "")
+        subprocess.run([sys.executable, "-c", "import dronecan"], check=True)
+        self.assertEqual(self.markers(marker), "['-c']\n")
+
+    def test_suite_listing_does_not_import_home_plant(self):
+        '''the service's suite listing, which runs the shared repository's
+        autotest.py and so pymavlink, is given the clean environment and does
+        not import a ~/.pymavlink/mavextra.py planted in the service user's
+        home (WP8 hostile fix)'''
+        tmp = self.tmpdir()
+        records = tmp / "records"
+        records.mkdir()
+        repo, commit = self.commit_repo(tmp, records)
+        marker, variables = self.service_environment(tmp)
+        self.set_app("ARDUPILOT_DIR", repo)
+        self.set_app("CLEAN_HOME", tmp / "clean-home")
+        started = self.record_started()
+
+        async def listing():
+            return (await app._get_subtests("Plane"), await app.list_test_vehicles(), await app.list_test_suites())
+        self.assertEqual(asyncio.run(listing()), (["Fake"], {"vehicles": ["Plane"]}, {"suites": ["test.Plane"]}))
+        self.assertEqual(self.markers(marker), "")
+        self.assertEqual([env for cmd, env in started], [dict(CLEAN_ENV, HOME=str(tmp / "clean-home"))] * 3)
 
 
 if __name__ == "__main__":
