@@ -105,9 +105,9 @@ class LocalImageTest(unittest.TestCase):
                     proc = subprocess.run(["sh", check, path], capture_output=True, text=True)
                     self.assertEqual((proc.returncode, proc.stdout), (1, ""))
                     self.assertEqual(proc.stderr, f"[entrypoint] refusing to start: {path}, the git config with "
-                                                  f"RT-150's URL rewrites, is not a regular file of root's, readable "
-                                                  f"by all and writable by root alone, in a directory only root can "
-                                                  f"write\n")
+                                                  f"RT-150's URL rewrites, is not a regular file of root's that only "
+                                                  f"root can write, others can read and the service user does read, "
+                                                  f"in a directory only root can write\n")
             proc = subprocess.run(["sh", check, ROOT_FILE], capture_output=True, text=True)
             self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, "", ""))
         entrypoint = read(os.path.join(LOCAL, "entrypoint.sh"))
@@ -205,7 +205,8 @@ class LocalImageTest(unittest.TestCase):
         # WP8 hostile fix, follow-up 2, fix round 2: both git config checks, run as the image runs them, on fixtures
         # made as root in a throwaway container. gitconfig-check.sh runs as root, as the entrypoint runs it, and
         # app.py's _check_clean_gitconfig as the service user, as the service runs it. Both accept only root's 0644
-        # file in root's 0755 directory, and both refuse every other owner, mode and directory case. No git runs
+        # file in root's 0755 directory, and both refuse every other owner, group, mode and directory case: the shell
+        # check asks whether the service user can read the file as that user, not by its mode bits. No git runs
         cases = {   # name: shell lines, run as root, that make /fx/<name>/gitconfig; True if both checks accept it
             "root 0644 in root 0755": ("chmod 644 $f", True),
             "root 0600": ("chmod 600 $f", False),
@@ -218,6 +219,8 @@ class LocalImageTest(unittest.TestCase):
             "in a directory its group can write": ("chmod 644 $f; chmod 775 $d", False),
             "in a directory others can write": ("chmod 644 $f; chmod 757 $d", False),
             "in ardupilot's directory": ("chmod 644 $f; chown ardupilot $d", False),
+            "root:ardupilot 0604": ("chmod 604 $f; chgrp ardupilot $f", False),
+            "in a directory the service user cannot search": ("chmod 644 $f; chmod 700 $d", False),
         }
         script = "set -e\nmkdir -p /fx\nchmod 755 /fx\n"
         for n, (name, (make, _)) in enumerate(cases.items()):
