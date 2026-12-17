@@ -946,25 +946,24 @@ def build_target(vehicle: str) -> str:
 
 def _submodule_updates_off(template: Path) -> bool:
     """Whether the build template was configured with --no-submodule-update
-    (its build/c4che says so); False when it cannot tell."""
+    (its build/c4che says so); False when it cannot tell, however reading it
+    fails (not UTF-8 included), so that the template is dropped."""
     try:
         cache = (template / "build" / "c4che" / "sitl_cache.py").read_text(encoding="utf-8")
-    except OSError:
+    except Exception:
         return False
     return re.search(r"^SUBMODULE_UPDATE = False$", cache, re.M) is not None
 
 
 def _configured_clean(template: Path) -> bool:
     """Whether the build template's configure ran in _clean_env() (waf's lock
-    file records its environment); False when it cannot tell."""
+    file records its environment); False when it cannot tell, however reading
+    or evaluating the record fails (not UTF-8, or a TypeError for {[]: 1}), so
+    that the template is dropped."""
     try:
-        lock = (template / WAF_LOCK).read_text(encoding="utf-8")
-    except OSError:
-        return False
-    found = re.search(r"^environ = (.*)$", lock, re.M)
-    try:
+        found = re.search(r"^environ = (.*)$", (template / WAF_LOCK).read_text(encoding="utf-8"), re.M)
         return found is not None and ast.literal_eval(found.group(1)) == _clean_env()
-    except (ValueError, SyntaxError):
+    except Exception:
         return False
 
 

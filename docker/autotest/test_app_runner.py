@@ -613,19 +613,21 @@ class TestRunner(unittest.TestCase):
     def test_startup_drops_templates_with_submodule_updates(self):
         '''the service drops the build templates configured with submodule
         updates, and any it cannot tell, when it starts: their copies' waf
-        builds would run git on the shared metadata (R3)'''
+        builds would run git on the shared metadata (R3). A build/c4che that
+        is not UTF-8 is one it cannot tell (WP8 hostile fix, round 1).'''
         tmp = self.tmpdir()
         for name in ("worktrees", "results"):
             (tmp / name).mkdir()
-        templates = {"bld-1111111111111111-plane": "SUBMODULE_UPDATE = True\n",
-                     "bld-2222222222222222-plane": "SUBMODULE_UPDATE = False\n",
-                     "bld-3333333333333333-plane": None}
+        templates = {"bld-1111111111111111-plane": b"SUBMODULE_UPDATE = True\n",
+                     "bld-2222222222222222-plane": b"SUBMODULE_UPDATE = False\n",
+                     "bld-3333333333333333-plane": None,
+                     "bld-4444444444444444-plane": b"SUBMODULE_UPDATE = False\n# \xff\n"}
         self.set_app("CLEAN_HOME", tmp / "clean-home")
         for name, cache in templates.items():
             c4che = tmp / "build_templates" / name / "build" / "c4che"
             c4che.mkdir(parents=True)
             if cache is not None:
-                (c4che / "sitl_cache.py").write_text(f"BOARD = 'sitl'\n{cache}")
+                (c4che / "sitl_cache.py").write_bytes(b"BOARD = 'sitl'\n" + cache)
             self.write_lock(tmp / "build_templates" / name, dict(CLEAN_ENV, HOME=str(tmp / "clean-home")))
         for name, value in (("WORKTREES_DIR", tmp / "worktrees"), ("RESULTS_DIR", tmp / "results"),
                             ("BUILD_TEMPLATES_DIR", tmp / "build_templates"), ("ARDUPILOT_DIR", tmp / "no-repo"),
@@ -687,7 +689,9 @@ class TestRunner(unittest.TestCase):
         '''the service drops the build templates whose configure did not run
         in the clean environment, as waf recorded it, and any it cannot tell,
         when it starts: their builds may have run code from the service
-        user's home (WP8 hostile fix)'''
+        user's home (WP8 hostile fix). A lock file that is not UTF-8, or whose
+        record ast cannot evaluate, is one it cannot tell (WP8 hostile fix,
+        round 1).'''
         tmp = self.tmpdir()
         for name in ("worktrees", "results"):
             (tmp / name).mkdir()
@@ -696,12 +700,16 @@ class TestRunner(unittest.TestCase):
         service = dict(clean, HOME="/home/ardupilot", PYTHONPATH="/data/shared-ardupilot/Tools/autotest")
         templates = {"bld-1111111111111111-plane": clean, "bld-2222222222222222-plane": service,
                      "bld-3333333333333333-plane": dict(clean, MAVLINK_DIALECT="common"),
-                     "bld-4444444444444444-plane": None}
+                     "bld-4444444444444444-plane": None,
+                     "bld-5555555555555555-plane": b"environ = {'HOME': '\xff'}\n",
+                     "bld-6666666666666666-plane": b"environ = {[]: 1}\n"}
         for name, environ in templates.items():
             c4che = tmp / "build_templates" / name / "build" / "c4che"
             c4che.mkdir(parents=True)
             (c4che / "sitl_cache.py").write_text("BOARD = 'sitl'\nSUBMODULE_UPDATE = False\n")
-            if environ is not None:
+            if isinstance(environ, bytes):
+                (tmp / "build_templates" / name / LOCK).write_bytes(environ)
+            elif environ is not None:
                 self.write_lock(tmp / "build_templates" / name, environ)
         for name, value in (("WORKTREES_DIR", tmp / "worktrees"), ("RESULTS_DIR", tmp / "results"),
                             ("BUILD_TEMPLATES_DIR", tmp / "build_templates"), ("ARDUPILOT_DIR", tmp / "no-repo"),
