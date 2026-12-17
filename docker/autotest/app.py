@@ -188,8 +188,12 @@ async def startup():
     # 1. Reload test history from disk
     load_persisted_tests()
 
-    # 2. Clean up orphaned test copies and buildlogs (plain dirs, just rm)
+    # 2. Clean up orphaned test copies and buildlogs (plain dirs, just rm),
+    # once each overlay work dir's root-owned work/ is gone (C6)
     if WORKTREES_DIR.exists():
+        for item in WORKTREES_DIR.iterdir():
+            if item.is_dir() and item.name.startswith(".work_"):
+                _clear_overlay_work(item.name.removeprefix(".work_"))
         for item in WORKTREES_DIR.iterdir():
             if item.is_dir():
                 shutil.rmtree(item, ignore_errors=True)
@@ -785,8 +789,43 @@ async def create_test_copy(test_id: str, template_path: Path) -> Path:
     return await overlay_mount(template_path, dest)
 
 
+def _clear_overlay_work(test_id: str):
+    """C6: overlayfs makes the work/ inside the overlay's work dir owned by
+    root with mode 0, so rmtree cannot enter it and the whole .work_<id>
+    leaked. The service may still rmdir it, as the owner of .work_<id>, once
+    it is empty. It is not empty after a test deleted files of the template
+    (waf's build does): the kernel leaves its shared whiteout (#<hex>) there.
+    The kernel clears work/ whenever an overlay is mounted on that work dir,
+    so mount and unmount one first, through the service's existing sudo
+    grant. Never while the test's copy is still mounted."""
+    copy_path = WORKTREES_DIR / test_id
+    upper = WORKTREES_DIR / f".upper_{test_id}"
+    inner = WORKTREES_DIR / f".work_{test_id}" / "work"
+    if not os.path.lexists(inner) or os.path.ismount(copy_path):
+        return
+    try:
+        os.rmdir(inner)
+        return
+    except OSError:
+        pass
+    # a work dir leaked by an earlier clean-up has lost its copy and upper dir
+    copy_path.mkdir(exist_ok=True)
+    upper.mkdir(exist_ok=True)
+    mount = subprocess.run(
+        ["sudo", "mount", "-t", "overlay", "overlay",
+         "-o", f"lowerdir={copy_path},upperdir={upper},workdir={inner.parent}", str(copy_path)],
+        capture_output=True, timeout=10)
+    if mount.returncode == 0:
+        subprocess.run(["sudo", "umount", str(copy_path)], capture_output=True, timeout=10)
+    try:
+        os.rmdir(inner)
+    except OSError as e:
+        logger.warning(f"Cannot remove {inner}: {e}")
+
+
 def cleanup_test_copy(test_id: str):
-    """Unmount overlay (if mounted) and remove the test copy."""
+    """Unmount overlay (if mounted) and remove the test copy, its overlay's
+    upper dir and its work dir."""
     copy_path = WORKTREES_DIR / test_id
     upper = WORKTREES_DIR / f".upper_{test_id}"
     work = WORKTREES_DIR / f".work_{test_id}"
@@ -794,6 +833,7 @@ def cleanup_test_copy(test_id: str):
     # Unmount overlay first (ignore error if it was a plain copy)
     subprocess.run(["sudo", "umount", str(copy_path)],
                    capture_output=True, timeout=10)
+    _clear_overlay_work(test_id)
 
     for p in (copy_path, upper, work):
         if p.exists():

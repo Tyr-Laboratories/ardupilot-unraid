@@ -448,6 +448,61 @@ class TestRunner(unittest.TestCase):
         self.shared_template_tests(1, ("plane-1",), ("plane-2",))
         self.assertEqual(self.seen(app.tests["plane-1"]), {"met": False, "names": ["plane-1"]})
 
+    def leave_overlay(self, tmp, test_id, deletes, unmount=True):
+        '''an overlay copy of a template at tmp/worktrees/test_id, as the
+        service makes one, through which a test reads and writes, and deletes
+        one of the template's files if deletes (waf's build does: overlayfs
+        then leaves its whiteout in the work dir's root-owned work/ when it
+        is unmounted). Returns the worktrees directory.'''
+        template = tmp / "build_templates" / "bld-0-plane"
+        template.mkdir(parents=True, exist_ok=True)
+        (template / "kept").write_text("kept")
+        (template / "doomed").write_text("doomed")
+        worktrees = tmp / "worktrees"
+        copy = worktrees / test_id
+        self.addCleanup(subprocess.run, ["sudo", "umount", str(copy)], capture_output=True)
+        asyncio.run(app.overlay_mount(template, copy))
+        self.assert_overlay(copy)
+        self.assertEqual((copy / "kept").read_text(), "kept")
+        (copy / "new").write_text("new")
+        if deletes:
+            (copy / "doomed").unlink()
+        if unmount:
+            subprocess.run(["sudo", "umount", str(copy)], check=True, capture_output=True)
+        with self.assertRaises(PermissionError):
+            os.listdir(worktrees / f".work_{test_id}" / "work")   # root's, mode 0
+        return worktrees
+
+    def test_cleanup_removes_overlay_dirs(self):
+        '''cleanup_test_copy removes the test's copy, upper dir and whole work
+        dir, the root-owned work/ inside included, whether the test left
+        work/ empty or deleted files of the template (C6)'''
+        for deletes in (False, True):
+            with self.subTest(deletes=deletes):
+                tmp = self.tmpdir()
+                self.set_app("WORKTREES_DIR", tmp / "worktrees")
+                worktrees = self.leave_overlay(tmp, "plane-1", deletes, unmount=False)
+                app.cleanup_test_copy("plane-1")
+                self.assertEqual(sorted(os.listdir(worktrees)), [])
+
+    def test_startup_removes_leaked_work_dirs(self):
+        '''the work dirs earlier clean-ups leaked (only .work_<id> with its
+        root-owned work/ is left) are gone once the service starts (C6)'''
+        tmp = self.tmpdir()
+        for name in ("worktrees", "results", "build_templates"):
+            (tmp / name).mkdir(exist_ok=True)
+        for test_id, deletes in (("plane-1", False), ("plane-2", True)):
+            worktrees = self.leave_overlay(tmp, test_id, deletes)
+            for leftover in (worktrees / test_id, worktrees / f".upper_{test_id}"):
+                shutil.rmtree(leftover)   # what the old clean-up removed
+        self.assertEqual(sorted(os.listdir(worktrees)), [".work_plane-1", ".work_plane-2"])
+        for name, value in (("WORKTREES_DIR", worktrees), ("RESULTS_DIR", tmp / "results"),
+                            ("BUILD_TEMPLATES_DIR", tmp / "nothing"), ("ARDUPILOT_DIR", tmp / "no-repo"),
+                            ("tests", {}), ("build_cache", {}), ("template_cache", {})):
+            self.set_app(name, value)
+        asyncio.run(app.startup())
+        self.assertEqual(sorted(os.listdir(worktrees)), [])
+
     def test_namespace_failure_names_step(self):
         '''a step of the test's namespace fails: the test never starts, is an
         ERROR (not a verdict), and its log names the step and its errno (R1).
