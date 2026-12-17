@@ -5,6 +5,7 @@ rests on, and its entrypoint's git config check. Runs with the rest of the
 determinism tests (README.md, "Tests").
 '''
 
+import configparser
 import os
 import re
 import stat
@@ -61,6 +62,15 @@ class LocalImageTest(unittest.TestCase):
         self.assertEqual(commands[:2], ["set -e", run.strip()])
         self.assertLess(1, next(n for n, line in enumerate(commands) if re.search(r"\bgit\b", line)))
         self.assertIn("COPY docker/local/gitconfig-check.sh /usr/local/sbin/\n", read(os.path.join(LOCAL, "Dockerfile")))
+
+    def test_service_has_no_user_site(self):
+        # WP8 hostile fix, follow-up: the service runs with PYTHONNOUSERSITE=1, so neither its own Python nor a
+        # process that keeps its environment reads the user site-packages in its HOME. A fresh hostile run clears
+        # the marker the service would leave at its start, so no proof run would catch this line going
+        config = configparser.ConfigParser(interpolation=None)
+        config.read_string(read(os.path.join(LOCAL, "supervisord.conf")))
+        environment = [item.strip() for item in config["program:autotest"]["environment"].split(",")]
+        self.assertIn('PYTHONNOUSERSITE="1"', environment)
 
 
 if __name__ == "__main__":
