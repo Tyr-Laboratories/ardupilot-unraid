@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+# AP_FLAKE8_CLEAN
+'''
+Classify every RED (non-SUCCESS) test of a deterministic run (design 8.8,
+D2 and D3), from a rerun of the REDs, two free-running runs of the base on
+the control branch (I5) and the stock runs, all on the same image.
+
+classify.py run --det DIR [--det-rerun DIR] --control DIR DIR --stock DIR [DIR ...]
+                --stock-universe FILE --out TSV
+    Writes one row per RED of --det to TSV, then prints "<CLASS>=<n>" per
+    class and "D2=PASS|FAIL D3=PASS|FAIL". FILE lists the tests that exist at
+    stock, one per line. Exit 0 iff D2 and D3 both pass, 1 if either fails,
+    2 if it cannot classify: --det has no rows, a run is unreadable, or a
+    usage error.
+classify.py signatures DIR
+    Prints "test\\tstate\\tsignature" for each non-SUCCESS row of DIR.
+
+Classes, the first that applies:
+  DET-UNSTABLE      the RED's compare.py --subset row against --det-rerun is
+                    not SAME, or it has none: no rerun, not rerun, another
+                    image, or compare failed (D3 fails closed)
+  INFRA             ERROR (or LOST) in --det
+  INTENTIONAL       a standing intentional failure (RT-109)
+  LAYER-DEFECT      a control run passes it: it passes free-running at the base
+  UNEXPLAINED       fewer than 2 control results
+  TEST-DEFECT       a fork-owned test whose check is wrong (KNOWN)
+  FORK-DEFECT       a known fork defect in its log (RULES)
+  then, for a test in the stock universe:
+  UNEXPLAINED       fewer than 2 stock results
+  FORK-BEHAVIOR     a stock run passes it
+  ENV               an ENV rule matches its log and every stock result fails
+                    with its normalized signature
+  STOCK-ALSO-FAILS  every stock result fails with its normalized signature
+  UNEXPLAINED       stock fails differently
+  and otherwise:
+  FORK-ONLY-FAILS   not a stock test, and it fails free-running at the base too
+Only SUCCESS and FAILURE rows count as control or stock results (V23); an
+ERROR, a LOST row or no row is none. A normalized signature has every number
+replaced by #. D2 fails on any LAYER-DEFECT; D3 on any DET-UNSTABLE, INFRA or
+UNEXPLAINED.
+
+Built on FC-PM's rebase-4.7.3-tools/classify.py (INTENTIONAL, KNOWN, RULES
+without the old layer's stall rules, FAIL_RE, STEP_RE, signature).
+'''
+
+import argparse
+import collections
+import os
+import re
+import sys
+from dataclasses import dataclass
+
+import compare
+import proof
+
+INTENTIONAL = {"test.Plane.SpinRealDynamicsDemonstration"}
+
+# Per-test verdicts established by log analysis (evidence in the baseline README).
+KNOWN = {
+    "test.Plane.ExtPosIntermittentData": (
+        "TEST-DEFECT",
+        "'drift' is distance flown in 2.2 s at 16 m/s (35 m); EKF-vs-truth error stayed 5-7 m"),
+    "test.Plane.ExtPosTimeoutNoLyingSnap": (
+        "TEST-DEFECT",
+        "no reset toward the lie (largest step 6 m); latitude-only check vs a fixed point while circling"),
+}
+
+# (class, label, regex searched in the RED's log)
+RULES = [
+    ("FORK-DEFECT", "undocumented fork log message ASPB",
+     r"Undocumented message: ASPB"),
+    ("ENV", "Replay: the server's per-test source copy is not waf-configured",
+     r"The project was not configured"),
+    ("ENV", "server's installed pymavlink rejects the mavlink XML; mavgen never returns",
+     r"Element 'superseded': This element is not expected"),
+    ("ENV", "terrain never finishes loading on this server (stock fails identically)",
+     r"Terrain pending="),
+]
+
+FAIL_RE = re.compile(r'FAILED: "[^"]*": (.*?) \(see ')
+STEP_RE = re.compile(r">>>> FAILED STEP: \S+ at .*?\d{4}(?: \((.*)\))?$")
+NUMBER = re.compile(r"\d+(\.\d+)?")
+RESULTS = ("SUCCESS", "FAILURE")
+TSV_HEADER = "test\tdet\trerun\tctrl\tstock\tclass\twhy\tdet_sig\tctrl_sig\tstock_sig"
+
+
+@dataclass
+class ClassRow:
+    test: str
+    det: str
+    rerun: str
+    ctrl: str
+    stock: str
+    cls: str
+    why: str
+    det_sig: str
+    ctrl_sig: str
+    stock_sig: str
+
+
+def signature(text: str) -> str:
+    '''The failure message of a test log: its FAILED line's exception, else a
+    FAILED STEP's reason, at most 160 characters.'''
+    m = FAIL_RE.search(text)
+    if m:
+        return m.group(1)[:160]
+    for line in text.splitlines():
+        s = STEP_RE.search(line)
+        if s and s.group(1):
+            return s.group(1)[:160]
+    return "no FAILED line (server ERROR / killed)" if text else "no log"
+
+
+def normalize(sig: str) -> str:
+    '''sig with each number replaced by #.'''
+    return NUMBER.sub("#", sig)
+
+
+def _log(run, test):
+    try:
+        with open(os.path.join(run, "tests", proof.family_name(test), "test.log"), encoding="latin-1") as f:
+            return f.read()
+    except FileNotFoundError:
+        return ""
+
+
+def _rule(text, cls):
+    '''The label of the first rule of class cls whose regex matches text.'''
+    return next((label for c, label, rx in RULES if c == cls and re.search(rx, text, re.M)), None)
+
+
+def _repeats(det, det_rerun):
+    '''({test: (compare row kind, detail)} of det against det_rerun, and why a
+    RED without a row is DET-UNSTABLE).'''
+    if det_rerun is None:
+        return {}, "no rerun of the REDs"
+    try:
+        result = compare.compare_runs(det, det_rerun, subset=True)
+    except Exception as e:   # no comparison is no evidence that the RED repeats
+        return {}, f"cannot compare with the rerun: {e}"
+    kinds = {test: (kind, detail) for test, kind, detail in result.rows if test != "*"}
+    whole = [detail for test, _, detail in result.rows if test == "*"]
+    return kinds, f"cannot compare with the rerun: {whole[0]}" if whole else "not in the rerun"
+
+
+def _rerun_rows(det_rerun):
+    try:
+        return proof.read_verdicts(det_rerun) if det_rerun is not None else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _results(runs, test):
+    '''(state, signature) of test in each run: state "-" for no row,
+    signature "" for SUCCESS and for no row.'''
+    out = []
+    for run, rows in runs:
+        state = rows[test].state if test in rows else "-"
+        out.append((state, "" if state in ("SUCCESS", "-") else signature(_log(run, test))))
+    return out
+
+
+def _class(test, state, log, sig, repeat, no_repeat, ctrl, stock, in_universe):
+    '''(class, why) of one RED; the order is the module docstring's.'''
+    if repeat is None:
+        return "DET-UNSTABLE", no_repeat
+    if repeat[0] != "SAME":
+        return "DET-UNSTABLE", f"differs from its rerun: {repeat[0]} {repeat[1]}".rstrip()
+    if state != "FAILURE":
+        return "INFRA", f"{state} in the deterministic run"
+    if test in INTENTIONAL:
+        return "INTENTIONAL", "standing intentional failure (RT-109)"
+    states = "/".join(s for s, _ in ctrl)
+    if any(s == "SUCCESS" for s, _ in ctrl):
+        why = f"passes free-running at the base (control {states})"
+        if any(s == "FAILURE" and normalize(c) == normalize(sig) for s, c in ctrl):
+            why += "; the other control run fails with the same normalized signature"
+        return "LAYER-DEFECT", why
+    results = [s for s, _ in ctrl if s in RESULTS]
+    if len(results) < 2:
+        return "UNEXPLAINED", f"{len(results)} control results (control {states}; only SUCCESS and FAILURE count)"
+    if test in KNOWN:
+        return KNOWN[test]
+    label = _rule(log, "FORK-DEFECT")
+    if label:
+        return "FORK-DEFECT", label
+    if not in_universe:
+        return "FORK-ONLY-FAILS", "not a stock test; it fails free-running at the base too"
+    stock_states = "/".join(s for s, _ in stock)
+    results = [(s, c) for s, c in stock if s in RESULTS]
+    if len(results) < 2:
+        return "UNEXPLAINED", f"{len(results)} stock results (stock {stock_states}; only SUCCESS and FAILURE count)"
+    if any(s == "SUCCESS" for s, _ in results):
+        return "FORK-BEHAVIOR", f"stock passes it (stock {stock_states})"
+    if all(normalize(c) == normalize(sig) for _, c in results):
+        label = _rule(log, "ENV")
+        if label:
+            return "ENV", label
+        return "STOCK-ALSO-FAILS", "stock fails with the same normalized signature"
+    return "UNEXPLAINED", "stock fails differently"
+
+
+def classify(det: str, det_rerun: str | None, control: list[str], stock: list[str],
+             stock_universe: set[str]) -> list[ClassRow]:
+    '''One ClassRow per non-SUCCESS test of det, sorted by test. ValueError if
+    det has no rows at all; OSError or ValueError if a run is unreadable.'''
+    det_rows = proof.read_verdicts(det)
+    if not det_rows:
+        raise ValueError(f"nothing to classify: no rows in {det}")
+    controls = [(run, proof.read_verdicts(run)) for run in control]
+    stocks = [(run, proof.read_verdicts(run)) for run in stock]
+    repeats, no_repeat = _repeats(det, det_rerun)
+    reruns = _rerun_rows(det_rerun)
+    rows = []
+    for test in sorted(t for t, r in det_rows.items() if r.state != "SUCCESS"):
+        state, log = det_rows[test].state, _log(det, test)
+        sig = signature(log)
+        ctrl = _results(controls, test)
+        in_universe = test in stock_universe
+        stk = _results(stocks, test) if in_universe else []
+        cls, why = _class(test, state, log, sig, repeats.get(test), no_repeat, ctrl, stk, in_universe)
+        rows.append(ClassRow(test, state, reruns[test].state if test in reruns else "-",
+                             "/".join(s for s, _ in ctrl) or "-", "/".join(s for s, _ in stk) or "-",
+                             cls, why, sig, " | ".join(c for _, c in ctrl if c), " | ".join(c for _, c in stk if c)))
+    return rows
+
+
+def d2_d3(rows: list[ClassRow]) -> tuple[bool, bool]:
+    '''(D2 passes, D3 passes): D2 fails on any LAYER-DEFECT, D3 on any
+    DET-UNSTABLE, INFRA or UNEXPLAINED.'''
+    classes = {row.cls for row in rows}
+    return "LAYER-DEFECT" not in classes, not classes & {"DET-UNSTABLE", "INFRA", "UNEXPLAINED"}
+
+
+def _cell(text):
+    return " ".join(str(text).split())
+
+
+def cmd_run(args):
+    with open(args.stock_universe, encoding="utf-8") as f:
+        universe = {line.strip() for line in f if line.strip()}
+    rows = classify(args.det, args.det_rerun, args.control, args.stock, universe)
+    with open(args.out, "w", encoding="utf-8") as f:
+        f.write(TSV_HEADER + "\n")
+        for r in rows:
+            cells = (r.test, r.det, r.rerun, r.ctrl, r.stock, r.cls, r.why, r.det_sig, r.ctrl_sig, r.stock_sig)
+            f.write("\t".join(_cell(v) for v in cells) + "\n")
+    for cls, n in sorted(collections.Counter(r.cls for r in rows).items()):
+        print(f"{cls}={n}")
+    d2, d3 = d2_d3(rows)
+    print(f"D2={'PASS' if d2 else 'FAIL'} D3={'PASS' if d3 else 'FAIL'}")
+    return 0 if d2 and d3 else 1
+
+
+def cmd_signatures(args):
+    for test, row in sorted(proof.read_verdicts(args.dir).items()):
+        if row.state != "SUCCESS":
+            print(f"{test}\t{row.state}\t{_cell(signature(_log(args.dir, test)))}")
+    return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="classify.py", description="Classify the REDs of a deterministic run.")
+    sub = p.add_subparsers(dest="command", required=True)
+    s = sub.add_parser("run", help="classify every RED of --det")
+    s.add_argument("--det", required=True, help="the deterministic run")
+    s.add_argument("--det-rerun", help="a rerun of its REDs")
+    s.add_argument("--control", required=True, nargs=2, metavar="DIR", help="two free-running runs of the base")
+    s.add_argument("--stock", required=True, nargs="+", metavar="DIR", help="the stock runs")
+    s.add_argument("--stock-universe", required=True, metavar="FILE", help="the tests that exist at stock")
+    s.add_argument("--out", required=True, metavar="TSV")
+    s.set_defaults(func=cmd_run)
+    s = sub.add_parser("signatures", help="the failure signature of each non-SUCCESS row")
+    s.add_argument("dir")
+    s.set_defaults(func=cmd_signatures)
+    try:
+        args = p.parse_args(argv)
+    except SystemExit as e:
+        return e.code
+    try:
+        return args.func(args)
+    except (OSError, ValueError) as e:
+        print(f"classify.py: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
