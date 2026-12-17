@@ -176,6 +176,20 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("compare.py: ", err.getvalue())
 
+    def test_empty(self):
+        # a comparison of no tests never passes (RT-161/162): exit 2, one stderr line, no SUMMARY
+        run_a, empty = os.path.join(self.tmp, "a"), os.path.join(self.tmp, "empty")
+        make_run(run_a, base())
+        make_run(empty, {})
+        for argv in ([empty, empty], ["--subset", run_a, empty]):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = compare.main(argv)
+            self.assertEqual((rc, out.getvalue()), (2, ""), argv)
+            self.assertRegex(err.getvalue(), r"\Acompare\.py: nothing to compare: [^\n]*\n\Z")
+        with self.assertRaises(ValueError):
+            compare.compare_runs(empty, empty)
+
 
 if __name__ == "__main__":
     unittest.main()

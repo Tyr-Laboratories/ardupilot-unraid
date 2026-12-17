@@ -22,8 +22,9 @@ Then each test, the first kind that applies:
   SAME      none of these
 
 Exit status: 0 if every row is SAME; 2 if any row is IDENTITY (the runs
-cannot be compared), a run directory is unreadable, or on a usage error;
-1 otherwise (any VERDICT, BINSET, BIN or MISSING).
+cannot be compared), there is no test to compare (one stderr line, no rows),
+a run directory is unreadable, or on a usage error; 1 otherwise (any
+VERDICT, BINSET, BIN or MISSING).
 
 Run directory layout (H39):
   DIR/run.json      a JSON object; "image_id" is the ID of the image the tests ran in
@@ -234,12 +235,17 @@ def _compare_test(run_a, run_b, test, states_a, states_b):
 
 
 def compare_runs(run_a: str, run_b: str, subset: bool = False) -> CompareResult:
-    '''Compare two run directories; subset compares only run B's tests.'''
+    '''Compare two run directories; subset compares only run B's tests.
+    Raises ValueError if there is no test to compare: an empty comparison
+    must never pass (RT-161/162).'''
     image_a, image_b = _image_id(run_a), _image_id(run_b)
     if image_a is None or image_b is None or image_a != image_b:
         return CompareResult([("*", "IDENTITY", f"image_id {image_a or 'none'} != {image_b or 'none'}")], 2)
     states_a, states_b = _read_states(run_a), _read_states(run_b)
     tests = sorted(states_b) if subset else sorted(set(states_a) | set(states_b))
+    if not tests:
+        raise ValueError(f"nothing to compare: no tests in {run_b}" if subset
+                         else f"nothing to compare: no tests in {run_a} or {run_b}")
     rows = [(test, *_compare_test(run_a, run_b, test, states_a, states_b)) for test in tests]
     kinds = {kind for _, kind, _ in rows}
     exit_code = 2 if "IDENTITY" in kinds else 0 if kinds <= {"SAME"} else 1
