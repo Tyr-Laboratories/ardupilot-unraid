@@ -52,14 +52,19 @@ RUN printf 'ardupilot ALL=(root) NOPASSWD: /bin/mount, /bin/umount, /usr/bin/mou
 # account. The two submodules that old fork commits still point there (mavlink,
 # DroneCAN/DSDL) resolve to the read-only local checkout's module stores
 # (/host/extpos, see docker-compose.yml); any other jack7169 URL is dead.
-RUN gosu ardupilot git config --global --add safe.directory '*' && \
-    gosu ardupilot git config --global protocol.file.allow always && \
-    gosu ardupilot git config --global --add url./host/extpos/.git/modules/modules/mavlink.insteadOf https://github.com/jack7169/mavlink && \
-    gosu ardupilot git config --global --add url./host/extpos/.git/modules/modules/mavlink.insteadOf https://github.com/jack7169/mavlink.git && \
-    gosu ardupilot git config --global --add url./host/extpos/.git/modules/modules/DroneCAN/DSDL.insteadOf https://github.com/jack7169/DSDL && \
-    gosu ardupilot git config --global --add url./host/extpos/.git/modules/modules/DroneCAN/DSDL.insteadOf https://github.com/jack7169/DSDL.git && \
-    gosu ardupilot git config --global --add url.file:///nonexistent/blocked-by-RT-150/.insteadOf https://github.com/jack7169/ && \
-    gosu ardupilot git config --global --add url.file:///nonexistent/blocked-by-RT-150/.insteadOf git@github.com:jack7169/
+# The settings are in /etc/ardupilot/gitconfig, which only root writes: the
+# service user's global config includes it, and the processes the service
+# runs the repository's code in, whose HOME is empty, get it as their global
+# config (GIT_CONFIG_GLOBAL, _clean_env in docker/autotest/app.py).
+RUN git config --file /etc/ardupilot/gitconfig --add safe.directory '*' && \
+    git config --file /etc/ardupilot/gitconfig protocol.file.allow always && \
+    git config --file /etc/ardupilot/gitconfig --add url./host/extpos/.git/modules/modules/mavlink.insteadOf https://github.com/jack7169/mavlink && \
+    git config --file /etc/ardupilot/gitconfig --add url./host/extpos/.git/modules/modules/mavlink.insteadOf https://github.com/jack7169/mavlink.git && \
+    git config --file /etc/ardupilot/gitconfig --add url./host/extpos/.git/modules/modules/DroneCAN/DSDL.insteadOf https://github.com/jack7169/DSDL && \
+    git config --file /etc/ardupilot/gitconfig --add url./host/extpos/.git/modules/modules/DroneCAN/DSDL.insteadOf https://github.com/jack7169/DSDL.git && \
+    git config --file /etc/ardupilot/gitconfig --add url.file:///nonexistent/blocked-by-RT-150/.insteadOf https://github.com/jack7169/ && \
+    git config --file /etc/ardupilot/gitconfig --add url.file:///nonexistent/blocked-by-RT-150/.insteadOf git@github.com:jack7169/ && \
+    gosu ardupilot git config --global include.path /etc/ardupilot/gitconfig
 
 COPY docker/local/supervisord.conf /etc/ardupilot/supervisord.conf
 COPY docker/local/entrypoint.sh /entrypoint.sh
