@@ -321,3 +321,151 @@ Re-pinning. The built image and its manifest are the reference.
   in the container while no test runs. The build cache key (`build_cache_key`
   in `docker/autotest/app.py`) does not include the image, so the service
   would otherwise reuse SITL builds made with the old toolchain.
+
+## Determinism proof and gate
+
+The proof (design §8.8) runs Plane and QuadPlane test sets on the replica under
+several host-load profiles and requires identical verdicts and byte-identical
+DataFlash BINs across them. The gate reruns a fixed sample under the two
+harshest profiles. Their unit tests run with the rest (see Tests, above).
+
+### Run directory
+
+`proof.py run` writes one directory per run, in the layout `compare.py` reads
+(H39):
+
+| Path | Holds |
+|---|---|
+| `run.json` | `label`, `profile`, `commit`, `ref`, `api`, `container`, `image_id`, `manifest_sha256`, `aslr`, `warmup`, `concurrency`, `stress`, `cpus`, `started_utc`, `finished_utc`, `tests`; the hostile profile adds `plant_violations` |
+| `verdicts.tsv` | `test`, `state`, `batch`, `test_id`, `wall_s`: one row per test |
+| `tests/<Family>.<Test>/` | the row's test: `test.log` and `dataflash/*.BIN` (othercpu adds `rc` and `native-sitl.txt`) |
+| `raw/<batch>/` | each batch as fetched; its test moves to `tests/`, except the warm-up's |
+
+- `image_id` is the image the tests ran in, and `manifest_sha256` the sha256 of
+  its `/etc/ardupilot/image-manifest.txt`. Two runs compare only when both
+  match (H40).
+- `aslr` is `kernel.randomize_va_space`, always 2: address randomisation stays
+  on (H41).
+- `warmup` is the `batch` and `state` of the run's unloaded
+  `test.Plane.GetCapabilities`, which built the commit before any load (H12).
+  It is delivered, but never a row.
+- A row's `state` is SUCCESS, FAILURE or ERROR, or LOST when the test has no
+  verdict: no `test.log`, a build error (a wall-clock build timeout is never a
+  verdict), an ERROR that is not autotest's infrastructure exit, or a test that
+  was cancelled or never finished.
+
+### proof.py
+
+```sh
+proof.py tests --commit SHA --out FILE
+proof.py run --profile P --commit SHA --ref REF --out DIR [--tests-from FILE] [--resume]
+proof.py restore
+proof.py desktop RUN_DIR DEST --lane TEXT
+```
+
+- `tests` writes the sorted `test.<Suite>.<name>` of the Plane and QuadPlane
+  suites at SHA, each suite's `tests()` minus its `disabled_tests()`. It runs
+  `enum/list_tests.py` in a throwaway container on a `git archive` of SHA's
+  `Tools/` from `$DETFIX_WORKTREE`.
+- `run` first requires the profile's replica to be ready, idle
+  (`running_count` 0), without a CPU quota (`NanoCpus` 0) and without the
+  stress running, with `kernel.randomize_va_space` 2; otherwise it exits 2
+  without a row. It then builds the commit with the unloaded warm-up, applies
+  the profile's load, and runs each test as its own batch, at most the
+  profile's concurrency at a time, fetching each into `DIR`.
+  - Exit 0: every row is a verdict. 1: a LOST row, a plant violation, or a load
+    that was not as the profile says or was not removed. 2: a precondition
+    failed. 3: the run stopped early (fix the cause, then `--resume`).
+  - `--resume` continues `DIR` on the same image: only the tests with no row
+    or a LOST row run, never a verdict.
+  - Deliver every run that exits 0 or 1, since a LOST row is evidence too (J8):
+    `...; r=$?; [ $r -le 1 ] && python3 $DET/proof.py desktop ...`.
+- `restore` stops the stress and removes a CPU quota left on `ap-build-local`
+  (recreating its container), after an interrupted run.
+- `desktop` delivers a run: `DEST/GREEN|RED/<Family>.<Test>.{BIN,txt}`, the
+  warm-up in `DEST/WARMUP/`, and the lane appended to `dirname(DEST)/README.md`.
+
+| Profile | Runs on | At a time | What changes |
+|---|---|---|---|
+| quiet | ap-build-local | 4 | nothing |
+| saturated | ap-build-local | 16 | one busy loop per CPU inside the container (`detfix-stress`), stopped afterwards |
+| throttled | ap-build-local | 16 | `docker update --cpus 2`; afterwards the container is recreated (`--cpus 0` keeps the quota), and `NanoCpus` 0 and cpu.max `max 100000` are checked |
+| hostile | ap-build-hostile (port 8001) | 16 | the hostile replica, below |
+| othercpu | throwaway containers | 4 | `SMOKE_SUBSET` by default, with SITL under `qemu-aarch64 -cpu max` on the template the warm-up built; a watcher makes a row LOST if it sees SITL running natively |
+
+### SITL slots
+
+`MAX_SITL_INSTANCES=19`, in `../docker-compose.yml` and the hostile replica,
+leaves 16 usable slots because `BANNED_SITL_SLOTS` bans 0, 8 and 9. The
+16-slot profiles run all 16 at once.
+
+### compare.py
+
+`compare.py [--subset] RUN_A RUN_B` exits 0 if every test is SAME; 1 for any
+VERDICT, BINSET, BIN or MISSING row; 2 when the runs cannot be compared (another
+image or manifest, an IDENTITY or NOBIN row, an empty or unreadable run, or a run
+compared with itself). Nothing is masked, skipped or tolerated (design §5): a
+difference is fixed at its source, never filtered out of the comparison.
+
+### classify.py
+
+`classify.py run --det DIR [--det-rerun DIR] --control DIR DIR --stock DIR [DIR ...] --stock-universe FILE --out TSV`
+classifies each RED of `--det`. The first class that applies wins:
+DET-UNSTABLE, INFRA, INTENTIONAL, LAYER-DEFECT, UNEXPLAINED, TEST-DEFECT,
+FORK-DEFECT; then, for a stock test, UNEXPLAINED, FORK-BEHAVIOR, ENV,
+STOCK-ALSO-FAILS or UNEXPLAINED; otherwise FORK-ONLY-FAILS. The script's
+docstring defines each. D2 fails on any LAYER-DEFECT; D3 on any DET-UNSTABLE,
+INFRA or UNEXPLAINED. It exits 0 only when both pass. `classify.py signatures
+DIR` lists each RED's failure signature.
+
+D2's control is the free-running base: the local branch
+`fcpm/detfix-base-freerun` at 331c156c7c (51a967c59b with the old layer's
+switch reads renamed), never pushed (I5). A control run is
+`proof.py run --commit 331c156c7c5a26aa52507e91ec34b019ac169999 --ref fcpm/detfix-base-freerun ...`.
+
+### Hostile replica
+
+```sh
+EXTPOS_REPO=/path/to/ardupilot-starnav-extpos docker compose -f $DET/hostile/docker-compose.hostile.yml up -d
+python3 $DET/replica.py --api http://127.0.0.1:8001/autotest/api/ --container ap-build-hostile update
+# ... proof.py run --profile hostile ..., or gate.py ...
+EXTPOS_REPO=/path/to/ardupilot-starnav-extpos docker compose -f $DET/hostile/docker-compose.hostile.yml stop
+```
+
+A second container of `ap-build-local:latest`, on 127.0.0.1:8001 with its own
+volumes, set up so that every host difference found is present at once:
+- tmpfs worktrees (6 GB) and `/tmp` (4 GB): small disks, and directories listed
+  in another order;
+- an unlimited stack;
+- `MALLOC_ARENA_MAX=1`, `OPENBLAS_CORETYPE=NEOVERSEN1`, `LUA_PATH`,
+  `SITL_WATCHDOG_RESET`, `SITL_PANIC_EXIT` and `MAVLINK_DIALECT`;
+- `hostile/pymavlink-home` planted as the service's `~/.pymavlink`: a custom
+  mode map, and a `mavextra.py` that leaves a marker whenever pymavlink loads
+  it. Any marker but the service's own suite listing is a violation.
+
+A hostile run refuses another image or manifest than `ap-build-local`'s, so
+recreate it (`up -d --force-recreate`) after rebuilding that image. Never
+`down -v`.
+
+### The gate
+
+```sh
+python3 $DET/gate.py --commit SHA --ref REF --out DIR [--sample FILE] [--desk DEST --lane TEXT]
+```
+
+It requires the hostile replica up on `ap-build-local`'s image and manifest,
+and every sample test present at SHA. It updates both replicas, then runs
+`gate-sample.txt` (23 tests) under saturated and then hostile, delivering each
+run as it lands (`{profile}` in DEST and TEXT names the profile). It compares
+the two runs and prints `GATE: PASS` (exit 0) or `GATE: FAIL: <reason>; ...`
+(exit 1); it exits 2 when it cannot run.
+
+The gate is required before merging harness or SITL-HAL changes, and is part of
+the 4.7.3 re-stack's acceptance (design §8.8).
+
+### Keeping the Mac awake
+
+`proof.py run` spawns `caffeinate -dims -w <its pid>`, so the Mac neither sleeps
+nor idles while a run is going; a 16-slot profile of the full suite takes hours.
+Run `proof.py run` and `gate.py` in the background and wait for them to exit
+(see the top of this file).

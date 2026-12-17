@@ -4,6 +4,12 @@
 Run Plane and QuadPlane test sets on a replica under a host-load profile, and
 deliver each run for review (design section 8.8, the proof runs).
 
+proof.py tests --commit SHA --out FILE
+    Writes the sorted test.<Suite>.<name> of the Plane and QuadPlane suites at
+    SHA (each suite's tests() minus its disabled_tests()) to FILE, one per
+    line: enum/list_tests.py runs in a throwaway ap-build-local:latest
+    container on a git archive of SHA's Tools/ from $DETFIX_WORKTREE (H24).
+    Exit 0 ok; 1 if the listing fails; 2 for a usage error.
 proof.py run --profile P --commit SHA --ref REF --out DIR [--tests-from FILE] [--resume]
     Checks that the profile's replica is ready (J11), idle, without a CPU
     quota or stress, and with kernel.randomize_va_space 2 (H41); keeps the
@@ -67,6 +73,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -84,6 +91,7 @@ REPLICA = os.path.join(DET, "replica.py")
 COMPOSE = os.path.join(DET, "..", "docker-compose.yml")
 CAFFEINATE = ("caffeinate", "-dims", "-w")
 DEFAULT_EXTPOS = "/Users/jforbes/Documents/Development.nosync/ardupilot-starnav-extpos"
+DEFAULT_WORKTREE = DEFAULT_EXTPOS + "/.claude/worktrees/determinism-fix"
 LOCAL = "ap-build-local"
 IMAGE = "ap-build-local:latest"
 HOSTILE = "hostile"
@@ -388,6 +396,34 @@ def _check_replica(p):
         raise Refused(f"{p.container}: kernel.randomize_va_space is {aslr!r}, not 2 (H41)")
 
 
+def list_tests(commit: str) -> list[str]:
+    '''The sorted full names of the Plane and QuadPlane suites' tests at
+    commit (proof.py tests). RuntimeError if the archive, the container or
+    the listing fails.'''
+    worktree = os.environ.get("DETFIX_WORKTREE") or DEFAULT_WORKTREE
+    with tempfile.TemporaryFile() as git_err:
+        git = subprocess.Popen(["git", "-C", worktree, "archive", "--format=tar", commit, "Tools"],
+                               stdout=subprocess.PIPE, stderr=git_err)
+        try:
+            proc = _run([DOCKER, "run", "--rm", "-i", "--network", "none", "-v", os.path.join(DET, "enum") + ":/e:ro",
+                         "--entrypoint", "bash", IMAGE, "-c",
+                         "mkdir -p /tmp/t && cd /tmp/t && tar -xf - && python3 /e/list_tests.py Plane QuadPlane"],
+                        stdin=git.stdout)
+        finally:
+            git.stdout.close()
+            git_rc = git.wait()
+        git_err.seek(0)
+        git_text = git_err.read().decode(errors="replace").strip()
+    if git_rc != 0 or proc.returncode != 0:
+        raise RuntimeError(f"listing the tests at {commit} failed: git archive in {worktree} exit {git_rc}"
+                           f"{' (' + git_text + ')' if git_text else ''}, container exit {proc.returncode}")
+    names = proc.stdout.split()
+    bad = [name for name in names if not FULL_TEST.fullmatch(name)]
+    if not names or bad or len(set(names)) != len(names):
+        raise RuntimeError(f"the test listing at {commit} is not a set of test names: {bad[:5] or names[:5]}")
+    return sorted(names)
+
+
 def _keep_awake():
     '''caffeinate -dims until this process exits.'''
     try:
@@ -688,6 +724,10 @@ def _parser():
     p = argparse.ArgumentParser(prog="proof.py", description="Run, restore and deliver determinism proof runs.")
     sub = p.add_subparsers(dest="command", required=True)
 
+    s = sub.add_parser("tests", help="list the Plane and QuadPlane tests at a commit")
+    s.add_argument("--commit", required=True, help="full 40-hex SHA")
+    s.add_argument("--out", required=True, help="the file to write")
+
     s = sub.add_parser("run", help="run a test set on a replica under a profile")
     s.add_argument("--profile", required=True, choices=sorted(PROFILES))
     s.add_argument("--commit", required=True, help="full 40-hex SHA")
@@ -710,6 +750,18 @@ def main(argv=None):
         args = _parser().parse_args(argv)
     except SystemExit as e:
         return e.code
+    if args.command == "tests":
+        if not FULL_SHA.fullmatch(args.commit):
+            print(f"proof.py: --commit needs a full 40-hex SHA: {args.commit}", file=sys.stderr)
+            return 2
+        try:
+            names = list_tests(args.commit)
+        except (RuntimeError, OSError) as e:
+            print(f"proof.py: {e}", file=sys.stderr)
+            return 1
+        _write_atomic(args.out, "".join(name + "\n" for name in names))
+        print(f"proof.py: {len(names)} tests at {args.commit} in {args.out}", file=sys.stderr)
+        return 0
     if args.command == "restore":
         return restore()
     if args.command == "desktop":
