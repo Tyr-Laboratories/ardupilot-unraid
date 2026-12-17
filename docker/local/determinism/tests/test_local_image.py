@@ -16,6 +16,7 @@ import unittest
 LOCAL = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 GITCONFIG = "/etc/ardupilot/gitconfig"
 ROOT_FILE = "/etc/passwd"       # a regular file of root's, here and in the image
+IMAGE = "ap-build-local:latest"
 # git as a command word: not part of a path (.git, ardupilot.git) or of a name (ap_git, gitconfig-check.sh)
 GIT = re.compile(r"(?<![\w./-])git(?![\w./-])")
 
@@ -28,6 +29,42 @@ def read(path):
 def commands(script):
     '''the lines of a shell script that are not blank or comments'''
     return [line for line in script.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+
+
+def in_image(script, user, *mounts):
+    '''script, run by sh in a throwaway container of IMAGE as user, with no
+    network and the given -v mounts; its CompletedProcess. The image's own
+    git (2.34.1) differs from the host's: its git-submodule is a shell script
+    that clears GIT_CONFIG_COUNT before it recurses.'''
+    argv = ["docker", "run", "--rm", "--network", "none", "--user", user, "--tmpfs", "/tmp:rw,exec,mode=1777"]
+    for mount in mounts:
+        argv += ["-v", mount]
+    return subprocess.run(argv + ["--entrypoint", "sh", IMAGE, "-c", script], capture_output=True, text=True)
+
+
+# Made in the image as the service user: stores of three repositories, where outer has a submodule at a jack7169 URL
+# (middle) that has one at another (inner, depth 2); a git config with RT-150-style rewrites that map the jack7169
+# account to the stores and allow git's file transport for submodules; and a home whose ~/.gitconfig has no include
+NESTED_SUBMODULES = r'''set -e
+G="git -c user.name=test -c user.email=test@example.com -c init.defaultBranch=main"
+mkdir -p /tmp/stores/inner /tmp/stores/middle /tmp/stores/outer /tmp/home
+for r in inner middle outer; do $G init -q /tmp/stores/$r; done
+echo "depth 2" > /tmp/stores/inner/inner.txt
+$G -C /tmp/stores/inner add inner.txt
+$G -C /tmp/stores/inner commit -qm inner
+for pair in middle:inner outer:middle; do
+    p=${pair%%:*}
+    c=${pair##*:}
+    printf '[submodule "%s"]\n\tpath = %s\n\turl = https://github.com/jack7169/%s\n' $c $c $c > /tmp/stores/$p/.gitmodules
+    $G -C /tmp/stores/$p update-index --add --cacheinfo 160000,$($G -C /tmp/stores/$c rev-parse HEAD),$c
+    $G -C /tmp/stores/$p add .gitmodules
+    $G -C /tmp/stores/$p commit -qm $p
+done
+printf '[url "file:///tmp/stores/"]\n\tinsteadOf = https://github.com/jack7169/\n[protocol "file"]\n\tallow = always\n' \
+    > /tmp/gitconfig
+printf '[user]\n\tname = no include here\n' > /tmp/home/.gitconfig
+set +e
+'''
 
 
 def function(script, name):
@@ -97,8 +134,8 @@ class LocalImageTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 1)        # not root's
 
     def test_entrypoint_git_as_service_user(self):
-        # WP8 hostile fix, follow-up 2: no git in the image runs as root. Every git the entrypoint runs goes through
-        # ap_git, whose body runs it as the service user; no other line of the entrypoint names git
+        # WP8 hostile fix, follow-up 2: no git the entrypoint runs does so as root. Every one goes through ap_git,
+        # whose body runs it as the service user; no other line of the entrypoint names git
         entrypoint = read(os.path.join(LOCAL, "entrypoint.sh"))
         body = function(entrypoint, "ap_git")
         self.assertTrue(body.strip().startswith("gosu ardupilot "), body)
@@ -107,7 +144,7 @@ class LocalImageTest(unittest.TestCase):
         self.assertGreaterEqual(len(re.findall(r"\bap_git\b", entrypoint)), 8)
 
     def test_entrypoint_git_loads_gitconfig(self):
-        # WP8 hostile fix, follow-up 2: ap_git loads GITCONFIG at command scope, so the entrypoint's git rewrites a
+        # WP8 hostile fix, follow-up 2: ap_git reads GITCONFIG as its system config, so the entrypoint's git rewrites a
         # jack7169 URL to the dead path even when ~/.gitconfig has lost its include. ap_git runs as written, with a
         # gosu that runs its command as the test's user, and GITCONFIG replaced by a scratch file of the rewrite.
         # Real git with no network: only git's file transport is allowed, so an https URL left as is would be
@@ -128,7 +165,23 @@ class LocalImageTest(unittest.TestCase):
             proc = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("'/nonexistent/blocked-by-RT-150/other' does not appear to be a git repository", proc.stderr)
-        self.assertIn(f"GIT_CONFIG_VALUE_0={GITCONFIG} ", body)
+        self.assertIn(f"GIT_CONFIG_SYSTEM={GITCONFIG} ", body)
+
+    def test_entrypoint_git_rewrites_nested_submodules(self):
+        # WP8 hostile fix, follow-up 2, fix round 2: the entrypoint's git keeps RT-150's URL rewrites through
+        # submodule recursion, in the image's git. `submodule update --init --recursive` through ap_git checks out a
+        # submodule at a jack7169 URL whose own submodule, at depth 2, is at another, both rewritten to local stores,
+        # with no include in ~/.gitconfig. ap_git runs as written, as the service user, with a gosu that runs its
+        # command as that user, and GITCONFIG replaced by the scratch git config. No network, and only git's file
+        # transport is allowed, so a URL left as https would be refused, never fetched
+        body = function(read(os.path.join(LOCAL, "entrypoint.sh")), "ap_git")
+        script = (NESTED_SUBMODULES + 'gosu() { shift; "$@"; }\n'
+                  f"ap_git() {{\n{body.replace(GITCONFIG, '/tmp/gitconfig')}\n}}\n"
+                  "export HOME=/tmp/home GIT_ALLOW_PROTOCOL=file\n"
+                  "ap_git -C /tmp/stores/outer submodule update --init --recursive\n"
+                  "echo exit $?; test -f /tmp/stores/outer/middle/inner/inner.txt && echo depth-2 checked out\n")
+        proc = in_image(script, "ardupilot")
+        self.assertEqual(proc.stdout.splitlines()[-2:], ["exit 0", "depth-2 checked out"], proc.stdout + proc.stderr)
 
     def test_service_has_no_user_site(self):
         # WP8 hostile fix, follow-up: the service runs with PYTHONNOUSERSITE=1, so neither its own Python nor a

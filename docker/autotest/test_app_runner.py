@@ -967,15 +967,14 @@ class TestRunner(unittest.TestCase):
                 self.assertEqual(asyncio.run(app.run_cmd(["true"], keep_env=app.SUDO_MOUNT)), (0, ""))
         self.set_app("CLEAN_GITCONFIG", ROOT_EMPTY_GITCONFIG)
         self.assertEqual(asyncio.run(app.run_cmd(["true"], keep_env=app.SHARED_REPO_GIT)), (0, ""))
-        command_scope = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "include.path",
-                         "GIT_CONFIG_VALUE_0": ROOT_EMPTY_GITCONFIG}
-        self.assertEqual(started, [(["true"], None)] * 3 + [(["true"], {**os.environ, **command_scope})])
+        git = dict(os.environ, GIT_CONFIG_SYSTEM=ROOT_EMPTY_GITCONFIG)
+        self.assertEqual(started, [(["true"], None)] * 3 + [(["true"], git)])
 
     def test_shared_repo_git_loads_gitconfig(self):
-        '''git on the shared repo loads the git config with RT-150's URL
-        rewrites at command scope, so it rewrites a jack7169 URL to the dead
-        path even when the service user's ~/.gitconfig has lost its include of
-        that file. Real git with no network: only git's file transport is
+        '''git on the shared repo reads the git config with RT-150's URL
+        rewrites as its system config, so it rewrites a jack7169 URL to the
+        dead path even when the service user's ~/.gitconfig has lost its
+        include of that file. Real git with no network: only git's file transport is
         allowed, so an https URL left as is would be refused, never fetched.
         The git config is the test's own file, so its check is passed over
         (WP8 hostile fix, follow-up 2).'''
@@ -995,6 +994,79 @@ class TestRunner(unittest.TestCase):
                                           keep_env=app.SHARED_REPO_GIT))
         self.assertNotEqual(rc, 0)
         self.assertIn("'/nonexistent/blocked-by-RT-150/other' does not appear to be a git repository", out)
+
+    @staticmethod
+    def nested_submodules(tmp):
+        '''stores of three repositories: outer has a submodule at a jack7169
+        URL (middle), which has one at another (inner, depth 2). Also a scratch
+        git config with RT-150-style rewrites, mapping the jack7169 account to
+        the stores and allowing git's file transport for submodules, and a
+        scratch home whose ~/.gitconfig has no include. Returns outer, the git
+        config, the home and the file depth 2 checks out.'''
+        git = ["git", "-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "init.defaultBranch=main"]
+
+        def run(cwd, *args):
+            return subprocess.run(git + list(args), cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+        stores = tmp / "stores"
+        for name in ("inner", "middle", "outer"):
+            (stores / name).mkdir(parents=True)
+            run(stores / name, "init", "-q")
+        (stores / "inner" / "inner.txt").write_text("depth 2")
+        run(stores / "inner", "add", "inner.txt")
+        run(stores / "inner", "commit", "-qm", "inner")
+        for parent, child in (("middle", "inner"), ("outer", "middle")):
+            sha = run(stores / child, "rev-parse", "HEAD")
+            (stores / parent / ".gitmodules").write_text(
+                f'[submodule "{child}"]\n\tpath = {child}\n\turl = https://github.com/jack7169/{child}\n')
+            run(stores / parent, "update-index", "--add", "--cacheinfo", f"160000,{sha},{child}")
+            run(stores / parent, "add", ".gitmodules")
+            run(stores / parent, "commit", "-qm", parent)
+        config = tmp / "gitconfig"
+        config.write_text(f'[url "file://{stores}/"]\n\tinsteadOf = https://github.com/jack7169/\n'
+                          '[protocol "file"]\n\tallow = always\n')
+        home = tmp / "home"
+        home.mkdir()
+        (home / ".gitconfig").write_text("[user]\n\tname = no include here\n")
+        return stores / "outer", config, home, stores / "outer" / "middle" / "inner" / "inner.txt"
+
+    def test_shared_repo_git_rewrites_nested_submodules(self):
+        '''git on the shared repo keeps RT-150's URL rewrites through
+        submodule recursion: `submodule update --init --recursive` checks out
+        a submodule at a jack7169 URL whose own submodule, at depth 2, is at
+        another, both rewritten to local stores, with no include in
+        ~/.gitconfig. git-submodule clears GIT_CONFIG_COUNT before it recurses.
+        Real git with no network: only git's file transport is allowed, so a
+        URL left as https would be refused, never fetched. The git config is
+        the test's own file, so its check is passed over (WP8 hostile fix,
+        follow-up 2, fix round 2).'''
+        tmp = self.tmpdir()
+        repo, config, home, deepest = self.nested_submodules(tmp)
+        self.set_app("CLEAN_GITCONFIG", str(config))
+        self.set_app("_check_clean_gitconfig", lambda: None)
+        environment = mock.patch.dict(os.environ, {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
+                                                   "GIT_ALLOW_PROTOCOL": "file"})
+        environment.start()
+        self.addCleanup(environment.stop)
+        rc, out = asyncio.run(app.run_cmd(["git", "submodule", "update", "--init", "--recursive"], cwd=repo,
+                                          keep_env=app.SHARED_REPO_GIT))
+        self.assertEqual((rc, deepest.exists()), (0, True), out)
+
+    def test_clean_env_git_rewrites_nested_submodules(self):
+        '''the clean environment's git config, GIT_CONFIG_GLOBAL, survives
+        submodule recursion: git-submodule clears only what `git rev-parse
+        --local-env-vars` lists, and GIT_CONFIG_GLOBAL is not on that list.
+        So the same depth-2 checkout works in it. Only git's file transport
+        is allowed here too (WP8 hostile fix, follow-up 2, fix round 2).'''
+        tmp = self.tmpdir()
+        repo, config, home, deepest = self.nested_submodules(tmp)
+        self.set_app("CLEAN_HOME", tmp / "clean-home")
+        self.set_app("CLEAN_GITCONFIG", str(config))
+        self.set_app("_check_clean_gitconfig", lambda: None)
+        clean = app._clean_env
+        self.set_app("_clean_env", lambda: {**clean(), "GIT_ALLOW_PROTOCOL": "file"})
+        rc, out = asyncio.run(app.run_cmd(["git", "submodule", "update", "--init", "--recursive"], cwd=repo))
+        self.assertEqual((rc, deepest.exists()), (0, True), out)
 
     def test_test_process_has_no_user_site(self):
         '''a test's own process starts with PYTHONNOUSERSITE=1: its Python

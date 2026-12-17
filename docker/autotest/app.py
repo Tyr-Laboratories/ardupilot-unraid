@@ -491,7 +491,9 @@ def _clean_env() -> dict[str, str]:
     PYTHONNOUSERSITE keeps user site-packages out wherever HOME is; LANG and
     LC_ALL make Python read and write UTF-8 text; GIT_CONFIG_GLOBAL is the git
     config the submodule step needs (RT-150's URL rewrites, and
-    safe.directory and protocol.file.allow for the local module stores)."""
+    safe.directory and protocol.file.allow for the local module stores),
+    which submodule recursion keeps: it is not one of git's local-env-vars,
+    which git-submodule clears."""
     return {
         "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "HOME": str(CLEAN_HOME),
@@ -556,14 +558,18 @@ def _spawn_env(keep_env: str | None) -> dict[str, str] | None:
     its HOME is made (or found) empty and its git config is root's file,
     unless keep_env says why the process keeps the service's own (None:
     inherited). Git on the shared repo keeps it, starts only on the same git
-    config check, and loads that file at command scope (GIT_CONFIG_COUNT and
-    its first key and value), so RT-150's URL rewrites do not hang on the
-    include in the service user's ~/.gitconfig. The service's environment
-    has no GIT_CONFIG_* variable of its own for this to replace."""
+    config check, and reads that file as its system config
+    (GIT_CONFIG_SYSTEM; the image has no /etc/gitconfig for it to replace,
+    and GIT_CONFIG_NOSYSTEM is dropped). Every git it starts inherits that,
+    submodule recursion at any depth included: git-submodule clears only the
+    variables `git rev-parse --local-env-vars` lists, and GIT_CONFIG_SYSTEM
+    is not one of them, as GIT_CONFIG_COUNT is. So RT-150's URL rewrites do
+    not hang on the include in the service user's ~/.gitconfig. The
+    service's environment has no GIT_CONFIG_* variable of its own."""
     if keep_env == SHARED_REPO_GIT:
         _check_clean_gitconfig()
-        return {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "include.path",
-                "GIT_CONFIG_VALUE_0": CLEAN_GITCONFIG}
+        env = {name: value for name, value in os.environ.items() if name != "GIT_CONFIG_NOSYSTEM"}
+        return dict(env, GIT_CONFIG_SYSTEM=CLEAN_GITCONFIG)
     if keep_env:
         return None
     _make_clean_home()

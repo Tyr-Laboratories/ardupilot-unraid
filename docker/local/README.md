@@ -41,13 +41,16 @@ service's own environment. So no file in the service user's home, such as a
 reach a build. Git there reads the RT-150 mappings from the image's
 `/etc/ardupilot/gitconfig`, which the service user's global config includes
 too. Git on the shared repo, and every git the entrypoint runs (as the service
-user), loads that file at command scope as well, so the mappings never hang on
-the service user's `~/.gitconfig`. Nothing starts in the clean environment, and
-no git runs on the shared repo, unless that file is a regular file of root's,
-not a link, that only root can write and the service user can read: git would
-run as if a missing one were empty, or skip it as a missing include or an
-unreadable file, and lose the mappings without a word. Such a refusal, like a
-clean home that is not empty, is an infrastructure ERROR, and the entrypoint
+user, never as root), reads that file as its system config as well
+(`GIT_CONFIG_SYSTEM`; the image has no `/etc/gitconfig`). Every git they start
+inherits it, submodule recursion included, as git-submodule clears only git's
+local-env-vars, so for them the mappings do not hang on the service user's
+`~/.gitconfig`. Nothing starts in the clean environment, and no git runs on the
+shared repo, unless that file is a regular file of root's, not a link, that
+only root can write and the service user can read: git would run as if a
+missing one were empty, or skip it as a missing include or an unreadable file,
+and lose the mappings without a word. Such a refusal, like a clean home that is
+not empty, is an infrastructure ERROR, and the entrypoint
 (`gitconfig-check.sh`) refuses to start the container the same way, before any
 git. When the service starts, it drops each build template whose configure ran
 in another environment (waf's lock file records it); the template is rebuilt
