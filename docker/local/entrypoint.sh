@@ -19,9 +19,12 @@ for dir in /data/autotest-workdir /data/autotest-results /data/buildlogs "$G"; d
     chown ardupilot:ardupilot "$dir" 2>/dev/null || true
 done
 
-# Every git here runs as the service user: no git in the image runs as root
+# Every git here runs as the service user, so no git in the image runs as root,
+# and loads the image's git config with RT-150's URL rewrites at command scope,
+# whatever the service user's ~/.gitconfig says
 ap_git() {
-    gosu ardupilot git "$@"
+    gosu ardupilot env GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=include.path \
+        GIT_CONFIG_VALUE_0=/etc/ardupilot/gitconfig git "$@"
 }
 
 if [ ! -e "$G/waf" ] && [ -d "$H/.git" ]; then
@@ -32,7 +35,7 @@ if [ ! -e "$G/waf" ] && [ -d "$H/.git" ]; then
     ap_git -C "$G" remote add origin https://github.com/ArduPilot/ardupilot.git
     ap_git -C "$G" checkout --detach HEAD
     # Point each submodule URL at the matching local module store for this
-    # one command (the image's global config already maps the jack7169 ones).
+    # one command (ap_git's command-scope config already maps the jack7169 ones).
     REWRITES=""
     for cfg in $(find "$H/.git/modules" -maxdepth 8 -name config -type f); do
         s=$(dirname "$cfg")

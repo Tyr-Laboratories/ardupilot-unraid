@@ -106,6 +106,30 @@ class LocalImageTest(unittest.TestCase):
         self.assertEqual(gits, [line for line in body.splitlines() if GIT.search(line)])
         self.assertGreaterEqual(len(re.findall(r"\bap_git\b", entrypoint)), 8)
 
+    def test_entrypoint_git_loads_gitconfig(self):
+        # WP8 hostile fix, follow-up 2: ap_git loads GITCONFIG at command scope, so the entrypoint's git rewrites a
+        # jack7169 URL to the dead path even when ~/.gitconfig has lost its include. ap_git runs as written, with a
+        # gosu that runs its command as the test's user, and GITCONFIG replaced by a scratch file of the rewrite.
+        # Real git with no network: only git's file transport is allowed, so an https URL left as is would be
+        # refused, never fetched
+        body = function(read(os.path.join(LOCAL, "entrypoint.sh")), "ap_git")
+        with tempfile.TemporaryDirectory() as tmp:
+            home, config = os.path.join(tmp, "home"), os.path.join(tmp, "gitconfig")
+            os.makedirs(home)
+            with open(os.path.join(home, ".gitconfig"), "w", encoding="utf-8") as f:
+                f.write("[user]\n\tname = no include here\n")
+            with open(config, "w", encoding="utf-8") as f:
+                f.write('[url "file:///nonexistent/blocked-by-RT-150/"]\n\tinsteadOf = https://github.com/jack7169/\n')
+            script = ('gosu() { shift; "$@"; }\n'
+                      f"ap_git() {{\n{body.replace(GITCONFIG, config)}\n}}\n"
+                      "ap_git ls-remote https://github.com/jack7169/other\n")
+            env = {"PATH": os.environ["PATH"], "HOME": home, "XDG_CONFIG_HOME": os.path.join(home, ".config"),
+                   "GIT_CONFIG_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": "file"}
+            proc = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("'/nonexistent/blocked-by-RT-150/other' does not appear to be a git repository", proc.stderr)
+        self.assertIn(f"GIT_CONFIG_VALUE_0={GITCONFIG} ", body)
+
     def test_service_has_no_user_site(self):
         # WP8 hostile fix, follow-up: the service runs with PYTHONNOUSERSITE=1, so neither its own Python nor a
         # process that keeps its environment reads the user site-packages in its HOME. A fresh hostile run clears

@@ -967,7 +967,34 @@ class TestRunner(unittest.TestCase):
                 self.assertEqual(asyncio.run(app.run_cmd(["true"], keep_env=app.SUDO_MOUNT)), (0, ""))
         self.set_app("CLEAN_GITCONFIG", ROOT_EMPTY_GITCONFIG)
         self.assertEqual(asyncio.run(app.run_cmd(["true"], keep_env=app.SHARED_REPO_GIT)), (0, ""))
-        self.assertEqual(started, [(["true"], None)] * 4)       # three sudo stand-ins and root's git, nothing else
+        command_scope = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "include.path",
+                         "GIT_CONFIG_VALUE_0": ROOT_EMPTY_GITCONFIG}
+        self.assertEqual(started, [(["true"], None)] * 3 + [(["true"], {**os.environ, **command_scope})])
+
+    def test_shared_repo_git_loads_gitconfig(self):
+        '''git on the shared repo loads the git config with RT-150's URL
+        rewrites at command scope, so it rewrites a jack7169 URL to the dead
+        path even when the service user's ~/.gitconfig has lost its include of
+        that file. Real git with no network: only git's file transport is
+        allowed, so an https URL left as is would be refused, never fetched.
+        The git config is the test's own file, so its check is passed over
+        (WP8 hostile fix, follow-up 2).'''
+        tmp = self.tmpdir()
+        home = tmp / "home"
+        home.mkdir()
+        (home / ".gitconfig").write_text("[user]\n\tname = no include here\n")
+        config = tmp / "gitconfig"
+        config.write_text('[url "file:///nonexistent/blocked-by-RT-150/"]\n\tinsteadOf = https://github.com/jack7169/\n')
+        self.set_app("CLEAN_GITCONFIG", str(config))
+        self.set_app("_check_clean_gitconfig", lambda: None)
+        environment = mock.patch.dict(os.environ, {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
+                                                   "GIT_CONFIG_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": "file"})
+        environment.start()
+        self.addCleanup(environment.stop)
+        rc, out = asyncio.run(app.run_cmd(["git", "ls-remote", "https://github.com/jack7169/other"],
+                                          keep_env=app.SHARED_REPO_GIT))
+        self.assertNotEqual(rc, 0)
+        self.assertIn("'/nonexistent/blocked-by-RT-150/other' does not appear to be a git repository", out)
 
     def test_test_process_has_no_user_site(self):
         '''a test's own process starts with PYTHONNOUSERSITE=1: its Python

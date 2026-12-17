@@ -555,10 +555,15 @@ def _spawn_env(keep_env: str | None) -> dict[str, str] | None:
     """The environment of a process the service starts: _clean_env(), once
     its HOME is made (or found) empty and its git config is root's file,
     unless keep_env says why the process keeps the service's own (None:
-    inherited). Git on the shared repo keeps it, but starts only on the same
-    git config check: it gets RT-150's URL rewrites through the include."""
+    inherited). Git on the shared repo keeps it, starts only on the same git
+    config check, and loads that file at command scope (GIT_CONFIG_COUNT and
+    its first key and value), so RT-150's URL rewrites do not hang on the
+    include in the service user's ~/.gitconfig. The service's environment
+    has no GIT_CONFIG_* variable of its own for this to replace."""
     if keep_env == SHARED_REPO_GIT:
         _check_clean_gitconfig()
+        return {**os.environ, "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "include.path",
+                "GIT_CONFIG_VALUE_0": CLEAN_GITCONFIG}
     if keep_env:
         return None
     _make_clean_home()
