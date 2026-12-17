@@ -38,6 +38,8 @@ GOOD = ("SUCCESS", ID + "\n", {"00000001.BIN": b"g"})
 WARM_GOOD = ("SUCCESS", ID + "\n=== Waiting for SITL instance (16/16 free) ===\n", {"00000001.BIN": b"g"})
 BUILD_ERROR = "x\nBuild error: Build failed: Command timed out\n"
 HOSTILE = "ap-build-hostile"
+HOSTILE_PROFILE = "hostile"
+PLANTED = "['Tools/autotest/autotest.py', 'test.Plane.A']"     # a marker that autotest loaded the plant
 SMOKE = ["test.Plane.GetCapabilities", "test.Plane.ThrottleFailsafe", "test.Plane.ExtWindNaNFuzz", "test.Plane.ScriptStats",
          "test.Plane.DeterministicLuaOrder", "test.Plane.MAVFTP", "test.Plane.WatchdogHome", "test.QuadPlane.InitialMode"]
 DET_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -95,8 +97,9 @@ class FakeHost:
     (the service's STATE, its test.log text or None for none, {BIN name:
     bytes}); "replica.py fetch" writes them in replica.py's fetch layout.
     calls and envs log every command and the environment it was given.
-    markers holds each container's /tmp/hostile-plant-mavextra.* lines, and
-    plants the line a test's replica run adds to the hostile replica's.
+    markers holds each container's /tmp/hostile-plant-mavextra.* lines,
+    sentinels its /tmp/hostile-plant-run.* files, and plants the line a
+    test's replica run adds to the hostile replica's.
     othercpu maps a test to what run_one.sh leaves in /out: (rc or None,
     test.log, {BIN name: bytes}, native-sitl.txt text or None,
     wrapped-sitl.txt text or None).'''
@@ -119,6 +122,7 @@ class FakeHost:
         self.manifests = {"ap-build-local": MANIFEST, HOSTILE: MANIFEST}
         self.latest = (IMG, MANIFEST)    # ap-build-local:latest's ID and manifest sha256
         self.markers, self.plants, self.markers_readable = {}, {}, True
+        self.sentinels, self.read_raises = {}, False
         self.templates, self.othercpu = set(), {}
 
     def clear(self):
@@ -208,13 +212,24 @@ class FakeHost:
         if args == ["sha256sum", "/etc/ardupilot/image-manifest.txt"]:
             return self.done(0, f"{self.manifests[container]}  /etc/ardupilot/image-manifest.txt\n")
         if args == ["sh", "-c", proof.PLANT_CLEAR]:
-            self.markers[container] = []
+            self.wipe(container)
             return self.done()
         if args == ["sh", "-c", proof.PLANT_READ]:
+            if self.read_raises:
+                raise OSError("docker exec of the plant read failed")
             return self.done(0, "".join(self.markers.get(container, []))) if self.markers_readable else self.done(1)
+        if args[0] == "touch" and len(args) == 2 and args[1].startswith(proof.SENTINELS):
+            self.sentinels.setdefault(container, set()).add(args[1])
+            return self.done()
+        if args[:2] == ["test", "-f"]:
+            return self.done(0 if args[2] in self.sentinels.get(container, set()) else 1)
         if args[:2] == ["test", "-x"]:
             return self.done(0 if args[2] in self.templates else 1)
         raise AssertionError(f"unexpected docker command: {cmd}")
+
+    def wipe(self, container):
+        '''A stop and start of container, or another run's clear: no marker or sentinel is left in its /tmp.'''
+        self.markers[container], self.sentinels[container] = [], set()
 
     def run_one(self, cmd):
         '''docker run ... run_one.sh TEMPLATE TEST WRAPPER ...: write what the script leaves in /out.'''
@@ -354,10 +369,9 @@ class ProofTest(unittest.TestCase):
         markers = os.path.join(self.tmp, "markers")
         os.makedirs(markers)
         prefix = os.path.join(markers, "hostile-plant-mavextra.")
-        for pid, text in ((11, "['-c', 'Plane']\n['x.py']\n"), (12, ""), (13, "['y.py']"), (14, "['z.py']\n"), (15, " \n")):
+        for pid, text in ((11, "['-c', 'Plane']\n['x.py']\n"), (12, ""), (13, "['y.py']"), (15, " \n")):
             write(prefix + str(pid), text.encode())
-        os.chmod(prefix + "14", 0)
-        self.addCleanup(os.chmod, prefix + "14", 0o600)
+        os.makedirs(prefix + "14")          # N5: a marker no user can read, root included
         script = proof.PLANT_READ.replace("/tmp/hostile-plant-mavextra.", prefix)
         self.assertNotEqual(script, proof.PLANT_READ)
         proc = subprocess.run(["sh", "-c", script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -888,7 +902,8 @@ class RunTest(unittest.TestCase):
         self.assertEqual(json.loads(read(os.path.join(out, "run.json")))["plant_violations"], [])
         runs = self.host.run_indices()
         self.assertEqual(self.host.calls[runs[0]][2:6], ["--api", self.api.url, "--container", HOSTILE])
-        self.assertLess(self.host.index(["exec", HOSTILE, "sh", "-c", "rm -f /tmp/hostile-plant-mavextra.*"]), runs[0])
+        clear = "rm -f /tmp/hostile-plant-mavextra.* /tmp/hostile-plant-run.*"
+        self.assertLess(self.host.index(["exec", HOSTILE, "sh", "-c", clear]), runs[0])
         self.assertLess(runs[-1], self.host.index(["exec", HOSTILE, "sh", "-c", proof.PLANT_READ]))
         # a plant that a test ran makes the run exit 1 and is recorded; the rows stay verdicts
         self.host.plants = {B: "['Tools/autotest/autotest.py', 'test.QuadPlane.B']\n"}
@@ -907,32 +922,142 @@ class RunTest(unittest.TestCase):
         self.host.plants, self.host.results[B] = {A: "['x.py']\n"}, ("FAILURE", BUILD_ERROR, {})
         out = self.out("h3")
         self.assertEqual(self.run_profile("hostile", out, [A, B]), 1)
-        self.host.markers[HOSTILE] = []
+        self.host.wipe(HOSTILE)
         self.host.plants, self.host.results[B] = {}, GOOD
         self.assertEqual(self.run_profile("hostile", out, [A, B], resume=True), 1)
         self.assertEqual(meta_of(out)["plant_violations"], ["['x.py']"])
         self.assertEqual(read(os.path.join(out, "plant-markers.txt")), "['x.py']\n")
-        # A1 Important 1: a run killed after its last row (no finished_utc, no plant check) has its plant check
-        # rerun by a --resume with nothing to run
+        # A1 Important 1: a run killed after its last row (its markers never read) has them read by a --resume with
+        # nothing to run, its sentinel showing /tmp still holds them
         self.host.plants = {A: "['y.py']\n"}
         out = self.out("h5")
-        self.assertEqual(self.run_profile("hostile", out, [A]), 1)
-        drop_meta(out, "plant_violations")
-        set_meta(out, finished_utc=None)
-        os.remove(os.path.join(out, "plant-markers.txt"))
+        self.killed_after_window("hostile", out, [A])
+        self.assertNotIn("plant_violations", meta_of(out))
         self.assertEqual(self.run_profile("hostile", out, [A], resume=True), 1)
         self.assertEqual(meta_of(out)["plant_violations"], ["['y.py']"])
+        self.assertEqual(meta_of(out)["windows"][0]["plants"], "read")
         # and a finished hostile run with no plant record fails: plant_violations must be present and empty
         drop_meta(out, "plant_violations")
         self.assertEqual(self.run_profile("hostile", out, [A], resume=True), 1)
-        self.host.markers[HOSTILE] = []
-        set_meta(out, finished_utc=None)
-        self.assertEqual(self.run_profile("hostile", out, [A], resume=True), 1)    # the earlier reading is kept
         # markers that cannot be read fail the run (exit 1), never pass it
         self.host.markers_readable = False
         out = self.out("h4")
         self.assertEqual(self.run_profile("hostile", out, [A]), 1)
         self.assertEqual(len(meta_of(out)["plant_violations"]), 1)
+
+    def main(self, argv):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return proof.main(argv)
+
+    def lane(self, out, name):
+        """Deliver out as lane name; that lane's README.md text."""
+        self.assertEqual(self.main(["desktop", out, self.out(f"desk/{name}"), "--lane", name]), 0)
+        return read(self.out("desk/README.md")).split(f"## {name}\n", 1)[1].split("\n## ", 1)[0]
+
+    def hostile_a_then_b(self):
+        """A hostile run of A and B one at a time, A first: its argv for an --out."""
+        patcher = mock.patch.dict(proof.PROFILES, {HOSTILE_PROFILE: dataclasses.replace(
+            proof.PROFILES[HOSTILE_PROFILE], concurrency=1)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        tests_file = self.out("tests.txt")
+        with open(tests_file, "w", encoding="utf-8") as f:
+            f.write(f"{A}\n{B}\n")
+        self.host.results.update({A: GOOD, B: GOOD})
+        return lambda out: ["run", "--profile", HOSTILE_PROFILE, "--commit", SHA, "--ref", "fcpm/x",
+                            "--tests-from", tests_file, "--out", out]
+
+    def test_plant_evidence_exit3(self):
+        # N1: /tmp is a tmpfs that a stop and start (Task 39 Step 3) or another run's clear empties. The probe:
+        # A plants a violation, B's fetch raises (exit 3), then /tmp is emptied. The window's end read A's
+        # marker first, so the resume fails with it
+        argv = self.hostile_a_then_b()
+        self.host.plants, self.host.crash_on = {A: PLANTED + "\n"}, {B}
+        out = self.out("probe")
+        self.assertEqual(self.main(argv(out)), 3)
+        self.assertEqual(meta_of(out)["plant_violations"], [PLANTED])
+        self.host.wipe(HOSTILE)
+        self.host.plants, self.host.crash_on = {}, set()
+        self.assertEqual(self.main(argv(out) + ["--resume"]), 1)
+        self.assertEqual(meta_of(out)["plant_violations"], [PLANTED])
+        self.assertIn("plant violations: " + PLANTED, self.lane(out, "probe"))
+        # exit 3 whose end-of-window reading failed too, then /tmp emptied: A's markers are lost, a violation
+        self.host.plants, self.host.crash_on, self.host.read_raises = {A: PLANTED + "\n"}, {B}, True
+        out = self.out("exit3")
+        self.assertEqual(self.main(argv(out)), 3)
+        self.assertNotIn("plant_violations", meta_of(out))
+        self.host.wipe(HOSTILE)
+        self.host.plants, self.host.crash_on, self.host.read_raises = {}, set(), False
+        self.assertEqual(self.main(argv(out) + ["--resume"]), 1)
+        lost = meta_of(out)["plant_violations"]
+        self.assertEqual(len(lost), 1, lost)
+        self.assertRegex(lost[0], r"^plant evidence lost: /tmp/hostile-plant-run\.[0-9a-f]{32} is not on "
+                                  r"ap-build-hostile .*; the markers of 1 rows were never stored$")
+        self.assertEqual([w["plants"] for w in meta_of(out)["windows"]], ["lost", "read"])
+        self.assertIn("plant violations: " + lost[0], self.lane(out, "exit3"))
+
+    def test_plant_evidence_killed(self):
+        # N1: a signal kill (nothing after the window runs: no reading), then /tmp emptied: the same
+        argv = self.hostile_a_then_b()
+        self.host.plants, self.host.crash_on = {A: PLANTED + "\n"}, {B}
+        out = self.out("killed")
+        self.assertIsInstance(self.killed_after_window(HOSTILE_PROFILE, out, [A, B]), OSError)
+        self.host.wipe(HOSTILE)
+        self.host.plants, self.host.crash_on = {}, set()
+        self.assertEqual(self.main(argv(out) + ["--resume"]), 1)
+        lost = meta_of(out)["plant_violations"]
+        self.assertEqual(len(lost), 1, lost)
+        self.assertRegex(lost[0], r"^plant evidence lost: .*; the markers of 1 rows were never stored$")
+        self.assertIn("plant violations: " + lost[0], self.lane(out, "killed"))
+        # killed after its last row, then /tmp emptied: the resume with nothing to run finds it too
+        self.host.plants = {A: PLANTED + "\n"}
+        out = self.out("killed-noop")
+        self.assertEqual(self.killed_after_window(HOSTILE_PROFILE, out, [A, B]), 1)
+        self.host.wipe(HOSTILE)
+        self.host.plants = {}
+        self.assertEqual(self.main(argv(out) + ["--resume"]), 1)
+        lost = meta_of(out)["plant_violations"]
+        self.assertEqual(len(lost), 1, lost)
+        self.assertRegex(lost[0], r"the markers of 2 rows were never stored$")
+
+    def test_plant_evidence_kept(self):
+        # N1: a correct run is never refused. The markers were stored, then the container restarted: the
+        # resume passes, and so does a resume with nothing to run after another restart
+        argv = self.hostile_a_then_b()
+        self.host.results[B] = ("FAILURE", ID + "\n" + BUILD_ERROR, {})
+        self.host.plants = {A: "['-c', 'Plane']\n"}         # the service's own suite listing
+        out = self.out("restarted")
+        self.assertEqual(self.main(argv(out)), 1)               # B is LOST
+        self.host.wipe(HOSTILE)
+        self.host.results[B], self.host.plants = GOOD, {}
+        self.assertEqual(self.main(argv(out) + ["--resume"]), 0)
+        self.assertEqual(meta_of(out)["plant_violations"], [])
+        set_meta(out, finished_utc=None)
+        self.host.wipe(HOSTILE)
+        self.assertEqual(self.main(argv(out) + ["--resume"]), 0)
+        # a window killed before any row landed, then /tmp emptied: no row's markers were lost
+        self.host.crash_on = {A}
+        out = self.out("killed-early")
+        self.assertIsInstance(self.killed_after_window(HOSTILE_PROFILE, out, [A, B]), OSError)
+        self.assertEqual(meta_of(out)["windows"][0]["rows"], [])
+        self.host.wipe(HOSTILE)
+        self.host.crash_on = set()
+        self.assertEqual(self.main(argv(out) + ["--resume"]), 0)
+        self.assertEqual(meta_of(out)["plant_violations"], [])
+
+    def test_plant_record_checked(self):
+        # N1: a resumed hostile run.json needs its sentinel's name and a valid plants record for each window
+        argv = self.hostile_a_then_b()
+        out = self.out("run")
+        self.assertEqual(self.main(argv(out)), 0)
+        good = meta_of(out)
+        self.assertRegex(good["plant_sentinel"], r"^[0-9a-f]{32}$")
+        self.assertEqual([w["plants"] for w in good["windows"]], ["read"])
+        for key, value in (("plant_sentinel", "../x"), ("windows", [dict(good["windows"][0], plants="?")])):
+            set_meta(out, **dict(good, **{key: value}))
+            self.assertEqual(self.main(argv(out) + ["--resume"]), 2, key)
+        set_meta(out, **good)
+        self.assertEqual(self.main(argv(out) + ["--resume"]), 0)
 
     def test_native(self):
         lines = ["qemu-aarch64 -cpu max /d/build/sitl/bin/arduplane -w", "/d/build/sitl/bin/arduplane --home x",

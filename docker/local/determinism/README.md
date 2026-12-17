@@ -336,7 +336,7 @@ harshest profiles. Their unit tests run with the rest (see Tests, above).
 
 | Path | Holds |
 |---|---|
-| `run.json` | `label`, `profile`, `commit`, `ref`, `api`, `container`, `image_id`, `manifest_sha256`, `aslr`, `warmup`, `concurrency`, `stress`, `cpus`, `load_problems`, `started_utc`, `finished_utc`, `tests`, `windows`; the hostile profile adds `plant_violations` |
+| `run.json` | `label`, `profile`, `commit`, `ref`, `api`, `container`, `image_id`, `manifest_sha256`, `aslr`, `warmup`, `concurrency`, `stress`, `cpus`, `load_problems`, `started_utc`, `finished_utc`, `tests`, `windows`; the hostile profile adds `plant_sentinel` and `plant_violations`, and each window's `plants` |
 | `verdicts.tsv` | `test`, `state`, `batch`, `test_id`, `wall_s`: one row per test |
 | `tests/<Family>.<Test>/` | the row's test: `test.log` and `dataflash/*.BIN` (othercpu adds `rc`, `native-sitl.txt` and `wrapped-sitl.txt`) |
 | `raw/<batch>/` | each batch as fetched; its test moves to `tests/`, except the warm-up's |
@@ -364,7 +364,15 @@ harshest profiles. Their unit tests run with the rest (see Tests, above).
 - `plant_violations` (hostile) is every marker the plant check found that is
   not the service's own suite listing (an empty or unreadable marker
   included), merged with the run's earlier readings: the markers sit on a
-  tmpfs that a stop or restart empties.
+  tmpfs that a stop or restart empties, so they are read whenever a window
+  ends, stopped early included.
+- `plant_sentinel` (hostile) names the run's sentinel,
+  `/tmp/hostile-plant-run.<plant_sentinel>` on the hostile replica, written
+  before each window's first row. A window's `plants` is null until a reading
+  stored its markers, then `read`. A reading that covers such rows needs the
+  sentinel to be there still: if it is gone, `/tmp` was emptied or cleared
+  since, the window's `plants` is `lost`, and `plant evidence lost` is a
+  violation.
 - A row's `state` is SUCCESS, FAILURE or ERROR, or LOST when the test has no
   verdict: no `test.log`, a build error (a wall-clock build timeout is never a
   verdict), an ERROR that is not autotest's infrastructure exit, or a test that
@@ -400,7 +408,8 @@ proof.py desktop RUN_DIR DEST --lane TEXT
   - `--resume` continues `DIR` on the same image: only the tests with no row
     or a LOST row run, never a verdict. With none left it finishes a run that
     never finished, once the replica is idle (else exit 2): it removes the
-    load a window that died left and, for hostile, reruns the plant check.
+    load a window that died left and, for hostile, reads the plant markers
+    that window never stored.
   - Deliver every run that exits 0 or 1, since a LOST row is evidence too (J8):
     `...; r=$?; [ $r -le 1 ] && python3 $DET/proof.py desktop ...`.
 - `restore` stops the stress and removes a CPU quota left on `ap-build-local`

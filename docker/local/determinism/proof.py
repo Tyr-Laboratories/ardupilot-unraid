@@ -51,8 +51,12 @@ hostile runs 16 at a time on the hostile replica (hostile/, port 8001), which
 must run the local replica's image and manifest (H40); its pymavlink plants
 leave markers, and any not from the service's own suite listing (an empty or
 unreadable marker included) is a violation (exit 1). The markers live on a
-tmpfs that a stop or restart empties, so each reading is merged with the
-run's earlier ones, never replacing them. othercpu runs SMOKE_SUBSET by
+tmpfs that a stop or restart empties, so they are read whenever a window
+ends, stopped early included, and each reading is merged with the run's
+earlier ones, never replacing them. A reading that covers rows whose markers
+were never stored needs the run's sentinel, written before each window's
+first row, to be there still; if it is gone, their markers were lost, a
+violation (N1). othercpu runs SMOKE_SUBSET by
 default, 4 at a time, each test in a throwaway ap-build-local:latest
 container with SITL under qemu-aarch64 -cpu max (othercpu/run_one.sh), on the
 template the warm-up built; its row is LOST unless the watcher saw SITL under
@@ -66,7 +70,10 @@ Run directory (compare.py's layout, H39):
                     windows (each window's stamp, rows, end_check: null until
                     it has run, then "done", or "unverified" once a later
                     invocation found it never ran, and the load_problems it
-                    found); hostile adds plant_violations
+                    found); hostile adds plant_sentinel (its sentinel is
+                    /tmp/hostile-plant-run.<plant_sentinel>), plant_violations,
+                    and each window's plants: null until a reading stored its
+                    markers, then "read", or "lost"
   DIR/verdicts.tsv  test, state, batch, test_id, wall_s
   DIR/tests/<Family>.<Test>/  the row's fetched test (test.log, dataflash/)
   DIR/raw/<batch>/  each batch as fetched; its test moves to DIR/tests/,
@@ -97,6 +104,7 @@ import threading
 import time
 import traceback
 import urllib.request
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
@@ -126,7 +134,8 @@ LOAD_CHECK_S, LOAD_POLL_S = 60, 0.5      # how long the stress may take to start
 SLOTS = 16                                # usable SITL slots for the profiles that run 16 at a time
 MAX_SITL_INSTANCES = "19"                 # the replica's pool: 19, less banned slots 0, 8 and 9
 MARKERS = "/tmp/hostile-plant-mavextra."
-PLANT_CLEAR = f"rm -f {MARKERS}*"
+SENTINELS = "/tmp/hostile-plant-run."    # a run's sentinel: SENTINELS + its plant_sentinel
+PLANT_CLEAR = f"rm -f {MARKERS}* {SENTINELS}*"
 # Every line of every marker; an empty marker file, or one that cannot be read, is
 # named instead (and so is a violation). awk ends a last line that lacks a newline.
 PLANT_READ = (f'for f in {MARKERS}*; do [ -e "$f" ] || continue; grep -q "[^[:space:]]" "$f"; r=$?; '
@@ -138,6 +147,7 @@ FULL_TEST = re.compile(r"test\.(Plane|QuadPlane)\.\w+")
 LABEL = re.compile(r"[\w.-]+")
 IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
+TOKEN = re.compile(r"[0-9a-f]{32}")
 BUILD_ERROR = re.compile(r"^Build error: ", re.M)
 INFRA_EXIT = re.compile(r"Infrastructure error \(exit code (-?[0-9]+)\)")
 POOL_LINE = re.compile(r"^=== Waiting for SITL instance \(\d+/(\d+) free\) ===$", re.M)
@@ -628,19 +638,44 @@ def _othercpu_row(p, commit, out, test, number):
 
 def _plant_check(p, out, meta):
     '''Read the hostile replica's plant markers and merge them into
-    out/plant-markers.txt (A1 Important 2): the markers sit on a tmpfs that a
-    stop or restart empties, so a reading never replaces an earlier one. The
-    violations are the run's recorded ones, those of every marker line ever
-    read, and a reading that failed. Returns them.'''
+    out/plant-markers.txt and run.json's plant_violations (A1 Important 2):
+    the markers sit on a tmpfs that a stop or restart empties, so a reading
+    never replaces an earlier one. The violations are the run's recorded
+    ones, those of every marker line ever read, and a reading that failed.
+    The reading stores the markers of the windows no reading stored yet only
+    if the run's sentinel, written before each window's first row, is still
+    there once the markers are read (N1); if it is gone, /tmp was emptied or
+    cleared after those windows began, and their rows' markers are lost, a
+    violation.'''
+    pending = [window for window in meta["windows"] if window.get("plants") is None]
     proc = _run([DOCKER, "exec", p.container, "sh", "-c", PLANT_READ])
     lines = [line for line in proc.stdout.splitlines() if line.strip()] if proc.returncode == 0 else []
-    failed = [] if proc.returncode == 0 else [f"plant markers not read: docker exec {p.container}: exit {proc.returncode}"]
+    found = [] if proc.returncode == 0 else [f"plant markers not read: docker exec {p.container}: exit {proc.returncode}"]
     path = os.path.join(out, "plant-markers.txt")
     merged = _union(_read_lines(path) or [], lines)
     _write_atomic(path, "".join(line + "\n" for line in merged))
-    for violation in plant_violations(lines) + failed:
+    rows, sentinel = sum(len(window["rows"]) for window in pending), SENTINELS + meta["plant_sentinel"]
+    rc = _run([DOCKER, "exec", p.container, "test", "-f", sentinel]).returncode if rows else 0
+    if rc != 0:
+        found.append(f"plant evidence lost: {sentinel} is not on {p.container} (test -f exit {rc}), so its /tmp was "
+                     f"emptied or cleared after the window began; the markers of {rows} rows were never stored")
+    for window in pending:
+        if rc != 0 or proc.returncode == 0:
+            window["plants"] = "lost" if rc != 0 else "read"
+    for violation in plant_violations(lines):
         print(f"proof.py: pymavlink plant executed: {violation}", file=sys.stderr)
-    return _union(_union(meta.get("plant_violations") or [], plant_violations(merged)), failed)
+    for problem in found:
+        print(f"proof.py: {problem}", file=sys.stderr)
+    meta["plant_violations"] = _union(_union(meta.get("plant_violations") or [], plant_violations(merged)), found)
+    _write_meta(out, meta)
+
+
+def _plant_window(p, out, meta):
+    '''Before a hostile window's first row: the markers of any window no
+    reading stored yet are read, then the run's sentinel is written (N1).'''
+    if any(window.get("plants") is None for window in meta["windows"]):
+        _plant_check(p, out, meta)
+    _docker("exec", p.container, "touch", SENTINELS + meta["plant_sentinel"])
 
 
 def _replica_row(p, commit, ref, out, test, batch):
@@ -798,8 +833,11 @@ def _open_run(out, meta, resume):
     windows = old.get("windows")
     if not isinstance(windows, list) or not all(
             isinstance(w, dict) and isinstance(w.get("stamp"), str) and isinstance(w.get("rows"), list)
-            and w.get("end_check") in (None, "done", "unverified") for w in windows):
+            and w.get("end_check") in (None, "done", "unverified") and w.get("plants") in (None, "read", "lost")
+            for w in windows):
         raise Refused(f"cannot resume {out}: run.json has no valid windows record")
+    if meta["profile"] == HOSTILE and not TOKEN.fullmatch(str(old.get("plant_sentinel"))):
+        raise Refused(f"cannot resume {out}: run.json has no valid plant_sentinel")
     return old, done
 
 
@@ -855,23 +893,29 @@ def _note_interrupted(out, meta, done):
 
 def _end_window(p, out, meta, window, loaded):
     '''The end of an invocation, its window run to the end or stopped early:
-    the load removed and, once the invocation has a window, the end check
-    recorded as done with its problems (N2), in the window and the run's
-    load_problems. Without a window no row ran, so they are only printed.'''
-    problems = _unload(p) if loaded else []
-    if window is None:
-        for problem in problems:
-            print(f"proof.py: {problem}", file=sys.stderr)
-        return
-    window.update(end_check="done", load_problems=problems)
-    _record_load(out, meta, problems)
+    a hostile window's plant markers read first (N1); then the load removed
+    and, once the invocation has a window, the end check recorded as done
+    with its problems (N2), in the window and the run's load_problems.
+    Without a window no row ran, so they are only printed.'''
+    try:
+        if window is not None and p.name == HOSTILE:
+            _plant_check(p, out, meta)
+    finally:
+        problems = _unload(p) if loaded else []
+        if window is not None:
+            window.update(end_check="done", load_problems=problems)
+            _record_load(out, meta, problems)
+        else:
+            for problem in problems:
+                print(f"proof.py: {problem}", file=sys.stderr)
 
 
 def _finish(p, out, meta):
-    '''The end checks after the last row (for hostile, the plant check), then
-    finished_utc.'''
-    if p.name == HOSTILE:
-        meta["plant_violations"] = _plant_check(p, out, meta)
+    '''finished_utc; for hostile, the markers of any window no reading stored
+    yet (its invocation died first, or its reading failed) are read before
+    (N1).'''
+    if p.name == HOSTILE and any(window.get("plants") is None for window in meta["windows"]):
+        _plant_check(p, out, meta)
     meta["finished_utc"] = _utc()
     _write_meta(out, meta)
 
@@ -889,7 +933,8 @@ def run_profile(profile: str, commit: str, ref: str, out: str, tests: list[str],
             "label": label, "profile": p.name, "commit": commit, "ref": ref, "api": p.api,
             "container": p.container, "image_id": None, "manifest_sha256": None, "aslr": None,
             "warmup": None, "concurrency": p.concurrency, "stress": p.stress, "cpus": p.cpus,
-            "load_problems": [], "started_utc": _utc(), "finished_utc": None, "tests": tests, "windows": []}, resume)
+            "load_problems": [], "started_utc": _utc(), "finished_utc": None, "tests": tests, "windows": [],
+            **({"plant_sentinel": uuid.uuid4().hex} if p.name == HOSTILE else {})}, resume)
     except Refused as e:
         print(f"proof.py: {e}", file=sys.stderr)
         return 2
@@ -933,10 +978,13 @@ def run_profile(profile: str, commit: str, ref: str, out: str, tests: list[str],
             loaded = True
             _load(p)
             _verify_load(p)
+            if p.name == HOSTILE:
+                _plant_window(p, out, meta)
         except Refused as e:
             print(f"proof.py: {e}", file=sys.stderr)
             return 2
-        window = {"stamp": stamp, "rows": [], "end_check": None, "load_problems": []}
+        window = {"stamp": stamp, "rows": [], "end_check": None, "load_problems": [],
+                  **({"plants": None} if p.name == HOSTILE else {})}
         meta["windows"].append(window)
         meta["finished_utc"] = None
         _write_meta(out, meta)
