@@ -59,20 +59,19 @@ def load_sample(path: str) -> list[str]:
 
 
 def gate_decision(compare_exit: int, sat: dict[str, proof.Row], hostile: dict[str, proof.Row],
-                  violations: list[str], exits: dict[str, int] | None = None,
-                  load_problems: dict[str, list[str]] | None = None) -> tuple[bool, list[str]]:
+                  violations: list[str], exits: dict[str, int],
+                  load_problems: dict[str, list[str]]) -> tuple[bool, list[str]]:
     '''(PASS, reasons): compare.py's exit; a run that exited 1 and each load
     problem a run recorded (A2 Important 1: its load was not as its profile
-    says); every row that is not a verdict of SUCCESS or FAILURE in either
-    run; and every plant violation.'''
+    says), both required for each profile (G1); every row that is not a
+    verdict of SUCCESS or FAILURE in either run; and every plant violation.'''
     reasons = []
     if compare_exit == 1:
         reasons.append("verdicts or BINs differ")
     elif compare_exit != 0:
         reasons.append("cannot compare: identity mismatch")
-    reasons += [f"the {profile} run exited 1" for profile in PROFILES if (exits or {}).get(profile) == 1]
-    reasons += [f"load problem in {profile}: {problem}" for profile in PROFILES
-                for problem in (load_problems or {}).get(profile, [])]
+    reasons += [f"the {profile} run exited 1" for profile in PROFILES if exits[profile] == 1]
+    reasons += [f"load problem in {profile}: {problem}" for profile in PROFILES for problem in load_problems[profile]]
     for profile, rows in (("saturated", sat), ("hostile", hostile)):
         reasons += [f"{row.state} in {profile}: {test}" for test, row in sorted(rows.items())
                     if row.state not in ("SUCCESS", "FAILURE")]

@@ -68,15 +68,24 @@ class GateTest(unittest.TestCase):
 
     def test_decision(self):
         good = rows(A="SUCCESS", B="FAILURE")
-        self.assertEqual(gate.gate_decision(0, good, good, []), (True, []))
-        self.assertEqual(gate.gate_decision(1, good, good, []), (False, ["verdicts or BINs differ"]))
-        self.assertEqual(gate.gate_decision(2, good, good, []), (False, ["cannot compare: identity mismatch"]))
-        self.assertEqual(gate.gate_decision(0, rows(A="ERROR", B="FAILURE"), good, []),
+        exits, loads = {"saturated": 0, "hostile": 0}, {"saturated": [], "hostile": []}
+        self.assertEqual(gate.gate_decision(0, good, good, [], exits, loads), (True, []))
+        self.assertEqual(gate.gate_decision(1, good, good, [], exits, loads), (False, ["verdicts or BINs differ"]))
+        self.assertEqual(gate.gate_decision(2, good, good, [], exits, loads), (False, ["cannot compare: identity mismatch"]))
+        self.assertEqual(gate.gate_decision(0, rows(A="ERROR", B="FAILURE"), good, [], exits, loads),
                          (False, ["ERROR in saturated: test.Plane.A"]))
-        self.assertEqual(gate.gate_decision(0, good, rows(A="LOST", B="FAILURE"), []),
+        self.assertEqual(gate.gate_decision(0, good, rows(A="LOST", B="FAILURE"), [], exits, loads),
                          (False, ["LOST in hostile: test.Plane.A"]))
-        self.assertEqual(gate.gate_decision(0, good, good, ["['Tools/autotest/autotest.py']"]),
+        self.assertEqual(gate.gate_decision(0, good, good, ["['Tools/autotest/autotest.py']"], exits, loads),
                          (False, ["pymavlink plant executed: ['Tools/autotest/autotest.py']"]))
+        self.assertEqual(gate.gate_decision(0, good, good, [], dict(exits, hostile=1), dict(loads, saturated=["x"])),
+                         (False, ["the hostile run exited 1", "load problem in saturated: x"]))
+        # G1: the runs' exits and load problems are required, for each profile: a caller cannot skip those checks
+        with self.assertRaises(TypeError):
+            gate.gate_decision(0, good, good, [])
+        for name, args in (("exits", ({"saturated": 0}, loads)), ("load problems", (exits, {"hostile": []}))):
+            with self.subTest(name), self.assertRaises(KeyError):
+                gate.gate_decision(0, good, good, [], *args)
 
     def test_run_and_deliver(self):
         # J7, J8: a run that exits 0 or 1 is delivered as it lands; exit 2 made no rows
@@ -147,7 +156,9 @@ class GateMainTest(unittest.TestCase):
             bin_data = self.hostile_bin if profile == "hostile" else b"x"
             make_run(out, {t: ("SUCCESS", {"00000001.BIN": bin_data}, ID + "\n") for t in tests})
             meta = json.loads(read(os.path.join(out, "run.json")))
-            meta.update(finished_utc="2026-12-16T00:00:00Z", load_problems=self.load_problems.get(profile, []))
+            meta["finished_utc"] = "2026-12-16T00:00:00Z"
+            if self.load_problems.get(profile, []) is not OMIT:
+                meta["load_problems"] = self.load_problems.get(profile, [])
             if profile == "hostile" and self.violations is not OMIT:
                 meta["plant_violations"] = self.violations
             with open(os.path.join(out, "run.json"), "w", encoding="utf-8") as f:
@@ -265,6 +276,33 @@ class GateMainTest(unittest.TestCase):
                 self.load_problems = {profile: [problem]}
                 rc, out, _ = self.gate()
                 self.assertEqual((rc, out.splitlines()[-1]), (1, f"GATE: FAIL: load problem in {profile}: {problem}"))
+
+    def test_load_record(self):
+        # G1: a run without a usable load record fails the gate: no load_problems, one that is not a list, or a
+        # run.json that cannot be read
+        for profile in ("saturated", "hostile"):
+            for name, problems, expected in (("no record", OMIT, "no load record in run.json"),
+                                             ("not a list", "x", "no load record in run.json")):
+                with self.subTest(profile, record=name):
+                    self.reset()
+                    self.load_problems = {profile: problems}
+                    rc, out, _ = self.gate()
+                    self.assertEqual((rc, out.splitlines()[-1]), (1, f"GATE: FAIL: load problem in {profile}: {expected}"))
+            with self.subTest(profile, record="unreadable run.json"):
+                self.reset()
+                original = self.run_profile
+
+                def broken(run_profile, commit, ref, out, tests, broken_profile=profile):
+                    rc = original(run_profile, commit, ref, out, tests)
+                    if run_profile == broken_profile:
+                        with open(os.path.join(out, "run.json"), "w", encoding="utf-8") as f:
+                            f.write("{")
+                    return rc
+
+                with mock.patch.object(proof, "run_profile", broken):
+                    rc, out, _ = self.gate()
+                self.assertEqual(rc, 1)
+                self.assertIn(f"load problem in {profile}: no load record: ", out.splitlines()[-1])
 
     def test_plant_record(self):
         # minor 4: a hostile run without a usable plant record fails the gate
