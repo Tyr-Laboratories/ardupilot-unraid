@@ -354,9 +354,12 @@ harshest profiles. Their unit tests run with the rest (see Tests, above).
   found wrong with its load (a stress that was not running, a quota that was
   not in place at the end or is left after it), and the unverified load of an
   interrupted window, merged across invocations, never replaced.
-- `windows` holds each invocation that ran rows: its `stamp`, its `rows`, and
-  its `end_check`, null until its end check has run, then `done` with the
-  `load_problems` it found. An end check is never repeated. A window whose
+- `windows` holds each invocation that got past the replica checks, recorded
+  before its warm-up (a new run's once the warm-up has a verdict): its
+  `stamp`, its `rows` (the tests whose batches it started, each recorded
+  before its batch starts), and its `end_check`, null until its end check has
+  run, then `done` with the `load_problems` it found (none count unless it
+  started a batch). An end check is never repeated. A window whose
   invocation died before its end check is marked `unverified` by the next
   invocation, and the load of its rows that are verdicts is a load problem.
   `--resume` refuses (exit 2) a malformed record: each window needs exactly
@@ -368,14 +371,15 @@ harshest profiles. Their unit tests run with the rest (see Tests, above).
   not the service's own suite listing (an empty or unreadable marker
   included), merged with the run's earlier readings: the markers sit on a
   tmpfs that a stop or restart empties, so they are read whenever a window
-  ends, stopped early included.
+  ends, stopped early included. A reading that fails, by a non-zero exit or
+  an error, is a violation.
 - `plant_sentinel` (hostile) names the run's sentinel,
   `/tmp/hostile-plant-run.<plant_sentinel>` on the hostile replica, written
-  before each window's first row. A window's `plants` is null until a reading
-  stored its markers, then `read`. A reading that covers such rows needs the
-  sentinel to be there still: if it is gone, `/tmp` was emptied or cleared
-  since, the window's `plants` is `lost`, and `plant evidence lost` is a
-  violation.
+  before each invocation's warm-up. A window's `plants` is null until a
+  reading stored its markers (its warm-up's and its tests'), then `read`. A
+  reading that covers such a window needs the sentinel to be there still: if
+  it is gone, `/tmp` was emptied or cleared since, the window's `plants` is
+  `lost`, and `plant evidence lost` is a violation.
 - A row's `state` is SUCCESS, FAILURE or ERROR, or LOST when the test has no
   verdict: no `test.log`, a build error (a wall-clock build timeout is never a
   verdict), an ERROR that is not autotest's infrastructure exit, or a test that

@@ -50,6 +50,26 @@ def read(path):
         return f.read()
 
 
+def lost(batches):
+    """The lost-evidence violation for this many unstored batches, as a regex."""
+    return (r"^plant evidence lost: /tmp/hostile-plant-run\.[0-9a-f]{32} not found on ap-build-hostile \(test -f "
+            rf"exit 1\), .*; the markers of {batches} batches \(warm-ups and tests\) were never stored$")
+
+
+class BreakOnce(io.StringIO):
+    """A stderr whose first write holding trigger raises BrokenPipeError (a dead tee), then works."""
+
+    def __init__(self, trigger):
+        super().__init__()
+        self.trigger, self.fired = trigger, False
+
+    def write(self, text):
+        if not self.fired and self.trigger in text:
+            self.fired = True
+            raise BrokenPipeError(32, "Broken pipe")
+        return super().write(text)
+
+
 def write(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "wb") as f:
@@ -123,6 +143,7 @@ class FakeHost:
         self.latest = (IMG, MANIFEST)    # ap-build-local:latest's ID and manifest sha256
         self.markers, self.plants, self.markers_readable = {}, {}, True
         self.sentinels, self.read_raises = {}, False
+        self.wipe_on = set()             # the hostile replica's /tmp is emptied right after these tests run
         self.templates, self.othercpu = set(), {}
 
     def clear(self):
@@ -146,6 +167,8 @@ class FakeHost:
             self.batches[batch] = test
             if container == HOSTILE and test in self.plants:
                 self.markers.setdefault(HOSTILE, []).append(self.plants[test])
+            if test in self.wipe_on:
+                self.wipe(container)
             if test in self.kill_stress_on:
                 self.stress = False
             if test in self.kill_quota_on:
@@ -497,20 +520,20 @@ class RunTest(unittest.TestCase):
     def out(self, name):
         return os.path.join(self.tmp, name)
 
-    def killed_after_window(self, profile, out, tests, **kwargs):
+    def killed_after_window(self, profile, out, tests, after="run_window", **kwargs):
         '''run_profile, then the run directory and the fake host's stress rewound to how they stood when its
-        window ended, its rows all landed or one raised: what a SIGKILL right then leaves (nothing after the
-        window ran). Returns what run_profile returned or raised.'''
-        snapshot, stress, real_window = out + ".at-kill", [], proof.run_window
+        window ended (or proof's function after returned or raised), its rows all landed or one raised: what a
+        SIGKILL right then leaves (nothing after it ran). Returns what run_profile returned or raised.'''
+        snapshot, stress, real = out + ".at-kill", [], getattr(proof, after)
 
-        def window_then_snapshot(*args, **kw):
+        def then_snapshot(*args, **kw):
             try:
-                return real_window(*args, **kw)
+                return real(*args, **kw)
             finally:
                 shutil.copytree(out, snapshot)
                 stress.append(self.host.stress)
 
-        with mock.patch.object(proof, "run_window", window_then_snapshot):
+        with mock.patch.object(proof, after, then_snapshot):
             try:
                 result = self.run_profile(profile, out, tests, **kwargs)
             except Exception as e:
@@ -741,12 +764,12 @@ class RunTest(unittest.TestCase):
                          [f"load unverified for 1 rows run by an interrupted window ({stamp})"])
         self.assertEqual(meta_of(out)["windows"][0]["end_check"], "unverified")
         self.assertTrue(meta_of(out)["finished_utc"])
-        # a window killed before any row landed leaves no row unverified
+        # a window killed before any row landed leaves no row unverified; A is in it from its batch's start (N1)
         out = self.out("early")
         self.host.crash_on = {A}
         self.assertIsInstance(self.killed_after_window("saturated", out, [A]), OSError)
         self.host.crash_on = set()
-        self.assertEqual(meta_of(out)["windows"][0]["rows"], [])
+        self.assertEqual(meta_of(out)["windows"][0]["rows"], [A])
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(proof.main(["restore"]), 0)        # the killed invocation left its stress running
         self.assertEqual(self.run_profile("saturated", out, [A], resume=True), 0)
@@ -934,7 +957,8 @@ class RunTest(unittest.TestCase):
         runs = self.host.run_indices()
         self.assertEqual(self.host.calls[runs[0]][2:6], ["--api", self.api.url, "--container", HOSTILE])
         clear = "rm -f /tmp/hostile-plant-mavextra.* /tmp/hostile-plant-run.*"
-        self.assertLess(self.host.index(["exec", HOSTILE, "sh", "-c", clear]), runs[0])
+        self.assertLess(self.host.index(["exec", HOSTILE, "sh", "-c", clear]), self.host.index(["exec", HOSTILE, "touch"]))
+        self.assertLess(self.host.index(["exec", HOSTILE, "touch"]), runs[0])        # N1: before the warm-up
         self.assertLess(runs[-1], self.host.index(["exec", HOSTILE, "sh", "-c", proof.PLANT_READ]))
         # a plant that a test ran makes the run exit 1 and is recorded; the rows stay verdicts
         self.host.plants = {B: "['Tools/autotest/autotest.py', 'test.QuadPlane.B']\n"}
@@ -1012,20 +1036,33 @@ class RunTest(unittest.TestCase):
         self.assertEqual(self.main(argv(out) + ["--resume"]), 1)
         self.assertEqual(meta_of(out)["plant_violations"], [PLANTED])
         self.assertIn("plant violations: " + PLANTED, self.lane(out, "probe"))
-        # exit 3 whose end-of-window reading failed too, then /tmp emptied: A's markers are lost, a violation
+        # exit 3 whose end-of-window reading raised too: that reading is a violation at once, like a non-zero
+        # exit; after /tmp is emptied, the window's markers (warm-up, A and B) are lost, a second one
+        not_read = "plant markers not read: docker exec ap-build-hostile: OSError: docker exec of the plant read failed"
         self.host.plants, self.host.crash_on, self.host.read_raises = {A: PLANTED + "\n"}, {B}, True
         out = self.out("exit3")
         self.assertEqual(self.main(argv(out)), 3)
-        self.assertNotIn("plant_violations", meta_of(out))
+        self.assertEqual(meta_of(out)["plant_violations"], [not_read])
         self.host.wipe(HOSTILE)
         self.host.plants, self.host.crash_on, self.host.read_raises = {}, set(), False
         self.assertEqual(self.main(argv(out) + ["--resume"]), 1)
-        lost = meta_of(out)["plant_violations"]
-        self.assertEqual(len(lost), 1, lost)
-        self.assertRegex(lost[0], r"^plant evidence lost: /tmp/hostile-plant-run\.[0-9a-f]{32} is not on "
-                                  r"ap-build-hostile .*; the markers of 1 rows were never stored$")
+        violations = meta_of(out)["plant_violations"]
+        self.assertEqual((len(violations), violations[0]), (2, not_read))
+        self.assertRegex(violations[1], lost(3))
         self.assertEqual([w["plants"] for w in meta_of(out)["windows"]], ["lost", "read"])
-        self.assertIn("plant violations: " + lost[0], self.lane(out, "exit3"))
+        self.assertIn("plant violations: " + "; ".join(violations), self.lane(out, "exit3"))
+        # PB: the same with no row landed (A's fetch raises): A's batch is in the window from its start
+        self.host.plants, self.host.crash_on, self.host.read_raises = {A: PLANTED + "\n"}, {A}, True
+        out = self.out("pb")
+        self.assertEqual(self.main(argv(out)), 3)
+        self.assertEqual((meta_of(out)["plant_violations"], meta_of(out)["windows"][0]["rows"]), ([not_read], [A]))
+        self.host.wipe(HOSTILE)
+        self.host.plants, self.host.crash_on, self.host.read_raises = {}, set(), False
+        self.assertEqual(self.main(argv(out) + ["--resume"]), 1)
+        violations = meta_of(out)["plant_violations"]
+        self.assertEqual((len(violations), violations[0]), (2, not_read))
+        self.assertRegex(violations[1], lost(2))
+        self.assertIn("plant violations: " + "; ".join(violations), self.lane(out, "pb"))
 
     def test_plant_evidence_killed(self):
         # N1: a signal kill (nothing after the window runs: no reading), then /tmp emptied: the same
@@ -1036,10 +1073,10 @@ class RunTest(unittest.TestCase):
         self.host.wipe(HOSTILE)
         self.host.plants, self.host.crash_on = {}, set()
         self.assertEqual(self.main(argv(out) + ["--resume"]), 1)
-        lost = meta_of(out)["plant_violations"]
-        self.assertEqual(len(lost), 1, lost)
-        self.assertRegex(lost[0], r"^plant evidence lost: .*; the markers of 1 rows were never stored$")
-        self.assertIn("plant violations: " + lost[0], self.lane(out, "killed"))
+        lost_now = meta_of(out)["plant_violations"]
+        self.assertEqual(len(lost_now), 1, lost_now)
+        self.assertRegex(lost_now[0], lost(3))
+        self.assertIn("plant violations: " + lost_now[0], self.lane(out, "killed"))
         # killed after its last row, then /tmp emptied: the resume with nothing to run finds it too
         self.host.plants = {A: PLANTED + "\n"}
         out = self.out("killed-noop")
@@ -1047,9 +1084,51 @@ class RunTest(unittest.TestCase):
         self.host.wipe(HOSTILE)
         self.host.plants = {}
         self.assertEqual(self.main(argv(out) + ["--resume"]), 1)
-        lost = meta_of(out)["plant_violations"]
-        self.assertEqual(len(lost), 1, lost)
-        self.assertRegex(lost[0], r"the markers of 2 rows were never stored$")
+        lost_now = meta_of(out)["plant_violations"]
+        self.assertEqual(len(lost_now), 1, lost_now)
+        self.assertRegex(lost_now[0], lost(3))
+        # PA: killed before any row landed (A's batch ran and planted, its fetch raised), then /tmp emptied:
+        # A's batch is in the window from its start, so its lost markers fail the run; and so do they when A
+        # planted nothing, the case round 2 passed (no marker can prove a batch planted nothing)
+        for name, plants in (("pa", {A: PLANTED + "\n"}), ("killed-early", {})):
+            with self.subTest(name):
+                self.host.plants, self.host.crash_on = plants, {A}
+                out = self.out(name)
+                self.assertIsInstance(self.killed_after_window(HOSTILE_PROFILE, out, [A, B]), OSError)
+                self.assertEqual(meta_of(out)["windows"][0]["rows"], [A])
+                self.host.wipe(HOSTILE)
+                self.host.plants, self.host.crash_on = {}, set()
+                self.assertEqual(self.main(argv(out) + ["--resume"]), 1)
+                lost_now = meta_of(out)["plant_violations"]
+                self.assertEqual(len(lost_now), 1, lost_now)
+                self.assertRegex(lost_now[0], lost(2))
+                self.assertEqual(meta_of(out)["load_problems"], [])         # A's row never landed (N3)
+                self.assertIn("plant violations: " + lost_now[0], self.lane(out, name))
+
+    def test_plant_evidence_warmup(self):
+        # N1: the sentinel is written before the warm-up, so the warm-up's markers are covered too. /tmp emptied
+        # right after the warm-up, while the run goes on: the window's end finds the sentinel gone
+        argv = self.hostile_a_then_b()
+        warm = "['Tools/autotest/autotest.py', 'test.Plane.GetCapabilities']\n"
+        self.host.plants, self.host.wipe_on = {WARM: warm}, {WARM}
+        out = self.out("wiped")
+        self.assertEqual(self.main(argv(out)), 1)
+        lost_now = meta_of(out)["plant_violations"]
+        self.assertEqual(len(lost_now), 1, lost_now)
+        self.assertRegex(lost_now[0], lost(3))
+        # killed after the warm-up and the load check, before any row, then /tmp emptied: the window was
+        # recorded before its warm-up, so the resume finds the warm-up's markers lost
+        self.host.wipe_on = set()
+        out = self.out("killed-warm")
+        self.killed_after_window(HOSTILE_PROFILE, out, [A, B], after="_verify_load")
+        self.assertEqual([(w["rows"], w["end_check"], w["plants"]) for w in meta_of(out)["windows"]], [([], None, None)])
+        self.host.wipe(HOSTILE)
+        self.host.plants = {}
+        self.assertEqual(self.main(argv(out) + ["--resume"]), 1)
+        lost_now = meta_of(out)["plant_violations"]
+        self.assertEqual(len(lost_now), 1, lost_now)
+        self.assertRegex(lost_now[0], lost(1))
+        self.assertEqual(meta_of(out)["load_problems"], [])
 
     def test_plant_evidence_kept(self):
         # N1: a correct run is never refused. The markers were stored, then the container restarted: the
@@ -1066,15 +1145,43 @@ class RunTest(unittest.TestCase):
         set_meta(out, finished_utc=None)
         self.host.wipe(HOSTILE)
         self.assertEqual(self.main(argv(out) + ["--resume"]), 0)
-        # a window killed before any row landed, then /tmp emptied: no row's markers were lost
-        self.host.crash_on = {A}
-        out = self.out("killed-early")
-        self.assertIsInstance(self.killed_after_window(HOSTILE_PROFILE, out, [A, B]), OSError)
-        self.assertEqual(meta_of(out)["windows"][0]["rows"], [])
+        # a resume refused at its warm-up reads that warm-up's markers before it exits, so a restart after it
+        # loses nothing: the next resume passes
+        out2 = self.out("refused")
+        self.host.results[B] = ("FAILURE", ID + "\n" + BUILD_ERROR, {})
+        self.assertEqual(self.main(argv(out2)), 1)
+        self.host.results[WARM], self.host.results[B] = ("FAILURE", BUILD_ERROR, {}), GOOD
+        self.assertEqual(self.main(argv(out2) + ["--resume"]), 2)
+        self.assertEqual([w["plants"] for w in meta_of(out2)["windows"]], ["read", "read"])
         self.host.wipe(HOSTILE)
-        self.host.crash_on = set()
-        self.assertEqual(self.main(argv(out) + ["--resume"]), 0)
-        self.assertEqual(meta_of(out)["plant_violations"], [])
+        self.host.results[WARM] = WARM_GOOD
+        self.assertEqual(self.main(argv(out2) + ["--resume"]), 0)
+
+    def test_plant_print_breaks(self):
+        # PD: a window's plants and the violations its reading found are written together, before anything
+        # is printed, so a stderr that breaks on the violation's line (a dead tee) cannot leave the window read
+        # without the violation
+        argv = self.hostile_a_then_b()
+        self.host.results[B] = ("FAILURE", ID + "\n" + BUILD_ERROR, {})
+        out = self.out("pd")
+        self.assertEqual(self.main(argv(out)), 1)               # B is LOST; the window's markers stored, clean
+        planted_b = PLANTED.replace("Plane.A", "QuadPlane.B")
+        self.host.results[B], self.host.plants = GOOD, {B: planted_b + "\n"}
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(BreakOnce("pymavlink plant executed")):
+            self.assertEqual(proof.main(argv(out) + ["--resume"]), 3)
+        self.assertEqual(meta_of(out)["plant_violations"], [planted_b])
+        self.host.plants = {}
+        self.assertEqual(self.main(argv(out) + ["--resume"]), 1)
+        self.assertIn("plant violations: " + planted_b, self.lane(out, "pd"))
+        # the same where nothing writes run.json after the reading: a killed run's resume with nothing to run
+        # reads its window's markers last; they are written before the line that breaks
+        self.host.plants = {B: planted_b + "\n"}
+        out = self.out("pd-noop")
+        self.assertEqual(self.killed_after_window(HOSTILE_PROFILE, out, [A, B]), 1)
+        self.host.plants = {}
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(BreakOnce("pymavlink plant executed")):
+            self.assertEqual(proof.main(argv(out) + ["--resume"]), 3)
+        self.assertEqual((meta_of(out)["plant_violations"], meta_of(out)["windows"][0]["plants"]), ([planted_b], "read"))
 
     def test_plant_record_checked(self):
         # N1: a resumed hostile run.json needs its sentinel's name and a valid plants record for each window
