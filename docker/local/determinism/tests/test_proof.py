@@ -758,6 +758,37 @@ class RunTest(unittest.TestCase):
             self.assertEqual(self.run_profile("saturated", out, [A], resume=True), 2, windows)
             self.assertEqual(self.host.calls, [])
 
+    def test_windows_record_checked(self):
+        # PE: a resumed run.json whose windows record is malformed is refused, one line and exit 2, before any
+        # replica command: each window has exactly a window's keys, a string stamp, distinct rows that are the
+        # run's tests, a known end_check and load_problems of strings
+        self.host.results[A] = GOOD
+        out = self.out("sat")
+        self.assertEqual(self.run_profile("saturated", out, [A]), 0)
+        good = meta_of(out)["windows"][0]
+        bad = {
+            "no end_check (PE)": {k: v for k, v in good.items() if k != "end_check"},
+            "an unknown end_check": dict(good, end_check="maybe"),
+            "an extra key": dict(good, plants=None),
+            "a row not in the run": dict(good, rows=[A, "test.Plane.Nope"]),
+            "a row twice": dict(good, rows=[A, A]),
+            "a row not a string": dict(good, rows=[[A]]),
+            "load_problems not strings": dict(good, load_problems=[1]),
+            "a stamp not a string": dict(good, stamp=None),
+            "not an object": [A],
+        }
+        for name, window in bad.items():
+            with self.subTest(name):
+                set_meta(out, windows=[window], finished_utc=None)
+                self.host.clear()
+                err = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    self.assertEqual(proof.run_profile("saturated", SHA, "fcpm/x", out, [A], resume=True), 2)
+                self.assertEqual(len(err.getvalue().splitlines()), 1, err.getvalue())
+                self.assertEqual(self.host.calls, [])
+        set_meta(out, windows=[good])
+        self.assertEqual(self.run_profile("saturated", out, [A], resume=True), 0)
+
     def test_interrupted_window(self):
         # N3: an invocation killed after its window, whose stress died while its rows ran, leaves no sign of it,
         # and the resume's own load passes its check; the killed window's rows are unverified, so it exits 1
@@ -1053,7 +1084,8 @@ class RunTest(unittest.TestCase):
         good = meta_of(out)
         self.assertRegex(good["plant_sentinel"], r"^[0-9a-f]{32}$")
         self.assertEqual([w["plants"] for w in good["windows"]], ["read"])
-        for key, value in (("plant_sentinel", "../x"), ("windows", [dict(good["windows"][0], plants="?")])):
+        for key, value in (("plant_sentinel", "../x"), ("windows", [dict(good["windows"][0], plants="?")]),
+                           ("windows", [{k: v for k, v in good["windows"][0].items() if k != "plants"}])):
             set_meta(out, **dict(good, **{key: value}))
             self.assertEqual(self.main(argv(out) + ["--resume"]), 2, key)
         set_meta(out, **good)

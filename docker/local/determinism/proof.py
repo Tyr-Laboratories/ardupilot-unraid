@@ -24,9 +24,10 @@ proof.py run --profile P --commit SHA --ref REF --out DIR [--tests-from FILE] [-
     applied, then removed) once that has run; an end check is never
     repeated. The rows of a window that died before its end check have
     unverified load, a load problem. --resume continues DIR on the same
-    image: it runs only the tests with no row or a LOST row, never a
-    verdict; with none left, it finishes a run that never finished, once the
-    replica is idle, removing the load a window that died left.
+    image, refusing a malformed windows record: it runs only the tests with
+    no row or a LOST row, never a verdict; with none left, it finishes a run
+    that never finished, once the replica is idle, removing the load a
+    window that died left.
     The exit, a resume's included, is what DIR/run.json records: 0 when every
     row is SUCCESS, FAILURE or ERROR, the run finished (finished_utc) and it
     recorded no load problem (and, for hostile, no plant violation); 1
@@ -812,6 +813,21 @@ def _check_args(commit, tests, label):
         raise Refused("a test is named twice")
 
 
+def _windows_ok(windows, tests, hostile):
+    '''A run.json's windows record is well formed (PE): a list of objects
+    with exactly a window's keys, a string stamp, distinct rows that are the
+    run's tests, a known end_check, load_problems of strings and, for
+    hostile, a known plants.'''
+    keys = {"stamp", "rows", "end_check", "load_problems"} | ({"plants"} if hostile else set())
+    return isinstance(windows, list) and all(
+        isinstance(w, dict) and set(w) == keys and isinstance(w["stamp"], str) and isinstance(w["rows"], list)
+        and all(test in tests for test in w["rows"]) and len(set(w["rows"])) == len(w["rows"])
+        and w["end_check"] in (None, "done", "unverified")
+        and isinstance(w["load_problems"], list) and all(isinstance(problem, str) for problem in w["load_problems"])
+        and (not hostile or w["plants"] in (None, "read", "lost"))
+        for w in windows)
+
+
 def _open_run(out, meta, resume):
     '''(run.json's data, rows so far). A new run needs an out without
     run.json; --resume needs one of the same label, profile, commit, ref and
@@ -830,11 +846,7 @@ def _open_run(out, meta, resume):
         value = old.get(key) if isinstance(old, dict) else None
         if value != meta[key]:
             raise Refused(f"cannot resume {out}: its {key} is {value!r}, not {meta[key]!r}")
-    windows = old.get("windows")
-    if not isinstance(windows, list) or not all(
-            isinstance(w, dict) and isinstance(w.get("stamp"), str) and isinstance(w.get("rows"), list)
-            and w.get("end_check") in (None, "done", "unverified") and w.get("plants") in (None, "read", "lost")
-            for w in windows):
+    if not _windows_ok(old.get("windows"), meta["tests"], meta["profile"] == HOSTILE):
         raise Refused(f"cannot resume {out}: run.json has no valid windows record")
     if meta["profile"] == HOSTILE and not TOKEN.fullmatch(str(old.get("plant_sentinel"))):
         raise Refused(f"cannot resume {out}: run.json has no valid plant_sentinel")

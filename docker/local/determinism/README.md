@@ -359,6 +359,9 @@ harshest profiles. Their unit tests run with the rest (see Tests, above).
   `load_problems` it found. An end check is never repeated. A window whose
   invocation died before its end check is marked `unverified` by the next
   invocation, and the load of its rows that are verdicts is a load problem.
+  `--resume` refuses (exit 2) a malformed record: each window needs exactly
+  these keys (hostile: and `plants`), distinct `rows` that are the run's
+  tests, a known `end_check`, and `load_problems` of strings.
 - `finished_utc` is set once the end checks ran; until then the run is
   unfinished.
 - `plant_violations` (hostile) is every marker the plant check found that is
