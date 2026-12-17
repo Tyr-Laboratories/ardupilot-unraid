@@ -106,6 +106,20 @@ class ClassifyTest(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(self.classify_one(**kwargs).cls, cls)
 
+    def test_replica_defect_fails_d3(self):
+        # C4 (RT-161/162): a RED whose log shows the replica refusing waf in the test's copy (fixed by WP8a) is
+        # INFRA, which fails D3, never ENV or STOCK-ALSO-FAILS: not even when every stock run fails the same way,
+        # as they would on a replica that regressed
+        refused = 'The project was not configured: run "waf configure" first!\n' + F
+        for name, kwargs in (("stock fails the same way", {"stock": [("FAILURE", refused)] * 2, "universe": True}),
+                             ("stock passes", {"stock": [("SUCCESS", "")] * 2, "universe": True}),
+                             ("a control run passes", {"ctrl": [("SUCCESS", ""), ("FAILURE", refused)]}),
+                             ("not a stock test", {})):
+            with self.subTest(name):
+                r = self.classify_one(det=("FAILURE", refused), **kwargs)
+                self.assertEqual(r.cls, "INFRA")
+                self.assertEqual(classify.d2_d3([r]), (True, False))
+
     def test_no_log(self):
         # C1: stock runs without a test.log reach the "no log" placeholder on that side, a det failure message
         # that reads "no log" reaches it on the other, and the placeholder matches nothing, not even itself

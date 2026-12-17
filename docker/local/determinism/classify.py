@@ -22,7 +22,8 @@ Classes, the first that applies:
   DET-UNSTABLE      the RED's compare.py --subset row against --det-rerun is
                     not SAME, or it has none: no rerun, not rerun, another
                     image, or compare failed (D3 fails closed)
-  INFRA             ERROR (or LOST) in --det
+  INFRA             ERROR (or LOST) in --det, or its log shows a known
+                    defect of the replica itself (REPLICA_DEFECTS)
   INTENTIONAL       a standing intentional failure (RT-109)
   LAYER-DEFECT      a control run passes it: it passes free-running at the base
   UNEXPLAINED       fewer than 2 control results
@@ -74,12 +75,19 @@ KNOWN = {
 RULES = [
     ("FORK-DEFECT", "undocumented fork log message ASPB",
      r"Undocumented message: ASPB"),
-    ("ENV", "Replay: the server's per-test source copy is not waf-configured",
-     r"The project was not configured"),
     ("ENV", "server's installed pymavlink rejects the mavlink XML; mavgen never returns",
      r"Element 'superseded': This element is not expected"),
     ("ENV", "terrain never finishes loading on this server (stock fails identically)",
      r"Terrain pending="),
+]
+
+# (label, regex searched in the RED's log): failures of the replica itself.
+# A RED caused by the replica's environment is a defect to fix, never a label
+# (RT-161/162), so such a RED is INFRA, which fails D3, whatever the control
+# and stock runs show: a regressed replica fails the stock runs the same way.
+REPLICA_DEFECTS = [
+    ("the replica refused waf in the test's copy (fixed by WP8a)",
+     r"The project was not configured"),
 ]
 
 CTRL = "331c156c7c5a26aa52507e91ec34b019ac169999"     # the control runs' commit (I5)
@@ -182,6 +190,9 @@ def _class(test, state, log, sig, repeat, no_repeat, ctrl, stock, in_universe):
         return "DET-UNSTABLE", f"differs from its rerun: {repeat[0]} {repeat[1]}".rstrip()
     if state != "FAILURE":
         return "INFRA", f"{state} in the deterministic run"
+    defect = next((label for label, rx in REPLICA_DEFECTS if re.search(rx, log, re.M)), None)
+    if defect:
+        return "INFRA", f"a replica defect: {defect}"
     if test in INTENTIONAL:
         return "INTENTIONAL", "standing intentional failure (RT-109)"
     states = "/".join(s for s, _ in ctrl)
