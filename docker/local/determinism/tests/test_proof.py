@@ -1132,7 +1132,7 @@ class RunTest(unittest.TestCase):
         self.assertEqual(self.run_profile("hostile", out, [A, B]), 1)
         self.assertEqual(meta_of(out)["plant_violations"], ["['-c', 'Plane']"])
         self.assertEqual(read(os.path.join(out, "plant-markers.txt")), "['-c', 'Plane']\n")
-        self.assertIn("proof.py: pymavlink plant executed: ['-c', 'Plane']\n", self.err.getvalue())
+        self.assertIn("proof.py: hostile plant executed: ['-c', 'Plane']\n", self.err.getvalue())
         self.assertEqual({t: r.state for t, r in proof.read_verdicts(out).items()}, {A: "SUCCESS", B: "SUCCESS"})
 
     def main(self, argv):
@@ -1361,7 +1361,7 @@ class RunTest(unittest.TestCase):
         self.assertEqual(self.main(argv(out)), 1)               # B is LOST; the window's markers stored, clean
         planted_b = PLANTED.replace("Plane.A", "QuadPlane.B")
         self.host.results[B], self.host.plants = GOOD, {B: planted_b + "\n"}
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(BreakOnce("pymavlink plant executed")):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(BreakOnce("hostile plant executed")):
             self.assertEqual(proof.main(argv(out) + ["--resume"]), 3)
         self.assertEqual(meta_of(out)["plant_violations"], [planted_b])
         self.host.plants = {}
@@ -1373,7 +1373,7 @@ class RunTest(unittest.TestCase):
         out = self.out("pd-noop")
         self.assertEqual(self.killed_after_window(HOSTILE_PROFILE, out, [A, B]), 1)
         self.host.plants = {}
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(BreakOnce("pymavlink plant executed")):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(BreakOnce("hostile plant executed")):
             self.assertEqual(proof.main(argv(out) + ["--resume"]), 3)
         self.assertEqual((meta_of(out)["plant_violations"], meta_of(out)["windows"][0]["plants"]), ([planted_b], "read"))
 
@@ -1503,7 +1503,7 @@ class RunTest(unittest.TestCase):
         not_read = "plant markers not read: docker exec ap-build-hostile: exit 1"
         self.assertEqual(rc, 1, stderr.getvalue()[-500:])
         self.assertTrue(stdout.getvalue().splitlines()[-1].startswith("GATE: FAIL: "), stdout.getvalue())
-        self.assertIn("pymavlink plant executed: " + not_read, stdout.getvalue().splitlines()[-1])
+        self.assertIn("hostile plant violation: " + not_read, stdout.getvalue().splitlines()[-1])
         self.assertIn("plant violations: " + not_read, read(os.path.join(desk, "README.md")).split("## gate-hostile", 1)[1])
 
     def test_plant_record_checked(self):

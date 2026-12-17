@@ -76,7 +76,7 @@ def gate_decision(compare_exit: int, sat: dict[str, proof.Row], hostile: dict[st
     for profile, rows in (("saturated", sat), ("hostile", hostile)):
         reasons += [f"{row.state} in {profile}: {test}" for test, row in sorted(rows.items())
                     if row.state not in ("SUCCESS", "FAILURE")]
-    reasons += [f"pymavlink plant executed: {violation}" for violation in violations]
+    reasons += [f"hostile plant violation: {violation}" for violation in violations]
     return not reasons, reasons
 
 

@@ -724,7 +724,7 @@ def _plant_check(p, out, meta):
             window["plants"] = "read" if seen == "present" else "lost"
     _write_meta(out, meta)
     for violation in plant_violations(lines):
-        print(f"proof.py: pymavlink plant executed: {violation}", file=sys.stderr)
+        print(f"proof.py: hostile plant executed: {violation}", file=sys.stderr)
     for problem in found:
         print(f"proof.py: {problem}", file=sys.stderr)
 

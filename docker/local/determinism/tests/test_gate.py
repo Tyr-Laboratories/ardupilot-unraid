@@ -77,7 +77,7 @@ class GateTest(unittest.TestCase):
         self.assertEqual(gate.gate_decision(0, good, rows(A="LOST", B="FAILURE"), [], exits, loads),
                          (False, ["LOST in hostile: test.Plane.A"]))
         self.assertEqual(gate.gate_decision(0, good, good, ["['Tools/autotest/autotest.py']"], exits, loads),
-                         (False, ["pymavlink plant executed: ['Tools/autotest/autotest.py']"]))
+                         (False, ["hostile plant violation: ['Tools/autotest/autotest.py']"]))
         self.assertEqual(gate.gate_decision(0, good, good, [], dict(exits, hostile=1), dict(loads, saturated=["x"])),
                          (False, ["the hostile run exited 1", "load problem in saturated: x"]))
         # G1: the runs' exits and load problems are required, for each profile: a caller cannot skip those checks
@@ -205,7 +205,7 @@ class GateMainTest(unittest.TestCase):
         # each FAIL names its reason, and both runs are still delivered
         self.violations = ["['x.py']"]
         rc, out, _ = self.gate()
-        self.assertEqual((rc, out.splitlines()[-1]), (1, "GATE: FAIL: pymavlink plant executed: ['x.py']"))
+        self.assertEqual((rc, out.splitlines()[-1]), (1, "GATE: FAIL: hostile plant violation: ['x.py']"))
         self.assertEqual(self.kinds().count("desktop"), 2)
         self.reset()
         self.hostile_bin = b"y"
@@ -330,7 +330,7 @@ class GateMainTest(unittest.TestCase):
                 self.reset()
                 self.violations = violations
                 rc, out, _ = self.gate()
-                self.assertEqual((rc, out.splitlines()[-1]), (1, f"GATE: FAIL: pymavlink plant executed: {expected}"))
+                self.assertEqual((rc, out.splitlines()[-1]), (1, f"GATE: FAIL: hostile plant violation: {expected}"))
         with self.subTest("unreadable run.json"):
             self.reset()
             original = self.run_profile
@@ -345,7 +345,7 @@ class GateMainTest(unittest.TestCase):
             with mock.patch.object(proof, "run_profile", broken):
                 rc, out, _ = self.gate()
             self.assertEqual(rc, 1)
-            self.assertIn("pymavlink plant executed: no plant record: ", out.splitlines()[-1])
+            self.assertIn("hostile plant violation: no plant record: ", out.splitlines()[-1])
 
 
 class TestsCommandTest(unittest.TestCase):
