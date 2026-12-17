@@ -322,11 +322,13 @@ _MS_PRIVATE = 0x40000
 
 def _copy_at_template(copy: Path, template: Path, report: socket.socket):
     """A preexec_fn that moves the test's process into a private user and mount
-    namespace in which copy is also mounted at template's path. If a step
-    fails, it sends "<step>: [Errno <n>] <reason>" on report, a datagram
-    socket, and raises, and then the test never starts: CPython replaces the
-    exception with a SubprocessError of its own, so report is how the service
-    learns which step failed."""
+    namespace in which copy is also mounted at template's path, then sends
+    "ns" on report, a datagram socket, with a descriptor of that namespace
+    attached (R2: the service holds it, recorded before the process can
+    exit). If a step fails, it sends "<step>: [Errno <n>] <reason>" instead
+    and raises, and then the test never starts: CPython replaces the exception
+    with a SubprocessError of its own, so report is how the service learns
+    which step failed."""
     libc = ctypes.CDLL(None, use_errno=True)
     unshare = libc.unshare
     unshare.argtypes = [ctypes.c_int]
@@ -358,6 +360,8 @@ def _copy_at_template(copy: Path, template: Path, report: socket.socket):
             check(mount(b"none", b"/", None, _MS_REC | _MS_PRIVATE, None))
             step = "bind"
             check(mount(source, target, None, _MS_BIND, None))
+            step = "hand over the mount namespace"
+            socket.send_fds(report, [b"ns"], [os.open("/proc/self/ns/mnt", os.O_RDONLY)])
         except OSError as e:
             try:
                 report.send(f"{step}: [Errno {e.errno}] {e.strerror}".encode(errors="replace"))
@@ -367,14 +371,27 @@ def _copy_at_template(copy: Path, template: Path, report: socket.socket):
     return enter
 
 
-def _received(sock: socket.socket) -> str:
-    """What the test's process sent on sock before it failed to start, if
-    anything (it has, as its exception reached the service after it sent)."""
+def _received(sock: socket.socket) -> tuple[str, int | None]:
+    """The datagram the test's process sent on sock before it exec'd or
+    failed to start, and the descriptor it carried: ("", None) if none. It
+    sent before the service saw it start or fail, so nothing waits here."""
     sock.setblocking(False)
     try:
-        return sock.recv(4096).decode(errors="replace")
+        msg, fds, _, _ = socket.recv_fds(sock, 4096, 1)
     except OSError:
-        return ""
+        return "", None
+    return msg.decode(errors="replace"), (fds[0] if fds else None)
+
+
+def _ns_identity(st: os.stat_result) -> tuple[int, int]:
+    return st.st_dev, st.st_ino
+
+
+def _release_mnt_ns(test_info: dict) -> None:
+    """Close the test's held mount namespace, once its last kill has run."""
+    fd = test_info.pop("mnt_ns", None)
+    if fd is not None:
+        os.close(fd)
 
 
 def _state_for_returncode(rc: int) -> str:
@@ -400,16 +417,28 @@ def _result_line(rc: int) -> str:
 
 def _kill_test_processes(test_id: str, proc) -> None:
     """RT-174: once a test has ended or been cancelled, kill its session's
-    process group and any process whose executable or working directory is
-    in its worktree, so no SITL outlives its test."""
+    process group, any process whose executable or working directory is in
+    its worktree, and every process in its private mount namespace, so no
+    process outlives its test. In that namespace a process can sit in the
+    copy through the template's path (waf and its compilers do), which the
+    path rule does not see. The service holds the namespace from the test's
+    start to its last kill, so no other namespace can take its identity."""
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
     root = WORKTREES_DIR / test_id
+    held = tests.get(test_id, {}).get("mnt_ns")
+    ns = _ns_identity(os.fstat(held)) if held is not None else None
     for p in psutil.process_iter(["exe", "cwd"]):
         paths = [Path(x) for x in (p.info["exe"], p.info["cwd"]) if x]
-        if any(x == root or root in x.parents for x in paths):
+        mine = any(x == root or root in x.parents for x in paths)
+        if not mine and ns is not None:
+            try:
+                mine = _ns_identity(os.stat(f"/proc/{p.pid}/ns/mnt")) == ns
+            except OSError:
+                pass
+        if mine:
             try:
                 p.kill()
             except psutil.Error:
@@ -1257,8 +1286,8 @@ async def run_test_async(test_id: str, vehicle: str, test_target: str,
             run_env["SIM_LOCKSTEP_INSTANCE"] = str(instance_num)
 
             # WP8a: the test's copy is also at its build template's path;
-            # the test's process reports on report_child why it could not
-            # start in that namespace
+            # the test's process hands over that namespace on report_child,
+            # or reports why it could not start in it
             report, report_child = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
             try:
                 enter_namespace = _copy_at_template(wt_path, build_tpl, report_child)
@@ -1283,11 +1312,16 @@ async def run_test_async(test_id: str, vehicle: str, test_target: str,
                         start_new_session=True,
                     )
                 except subprocess.SubprocessError as e:
+                    why, _ = _received(report)
                     raise RuntimeError(f"cannot start the test in its own namespace, with its copy at "
-                                       f"{build_tpl}: {_received(report) or e}") from e
+                                       f"{build_tpl}: {why or e}") from e
+                # RT-174 (R2): held until the test's last kill
+                _, test_info["mnt_ns"] = _received(report)
             finally:
                 report_child.close()
                 report.close()
+            if test_info["mnt_ns"] is None:
+                raise RuntimeError("the test's process did not hand over its mount namespace")
             test_info["process"] = proc
 
             line_count = 0
@@ -1307,6 +1341,7 @@ async def run_test_async(test_id: str, vehicle: str, test_target: str,
             # ports can go to another test
             if proc is not None:
                 _kill_test_processes(test_id, proc)
+            _release_mnt_ns(test_info)
             # Return instance slot to pool
             sitl_instance_pool.put_nowait(instance_num)
 

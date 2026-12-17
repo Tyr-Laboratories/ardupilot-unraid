@@ -84,6 +84,26 @@ sitl = subprocess.Popen([os.path.abspath("sitl"), "300"], stdout=subprocess.DEVN
 with open("pids", "w") as f:
     f.write("%d %d" % (os.getpid(), sitl.pid))
 '''
+# Stands in for a test whose process leaves its session (setsid) and sits in
+# the copy through the template's path, running a system binary, as a
+# compiler under waf can: neither the session's process group nor RT-174's
+# worktree path rule sees it, only its mount namespace. Records both pids,
+# then waits for the file RELEASE if it names one.
+ESCAPEE_AUTOTEST = '''\
+import os
+import subprocess
+import time
+
+RELEASE = %(release)r
+template = open("template").read()
+escapee = subprocess.Popen(["/bin/sleep", "300"], cwd=template, start_new_session=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+with open("pids", "w") as f:
+    f.write("%%d %%d" %% (os.getpid(), escapee.pid))
+deadline = time.monotonic() + 30
+while RELEASE and not os.path.exists(RELEASE) and time.monotonic() < deadline:
+    time.sleep(0.05)
+'''
 # Appended, it prints a line over asyncio's 64 KiB StreamReader limit instead
 # of exiting, so the runner's readline() raises ValueError.
 OVERLONG_LINE = 'sys.stdout.write("x" * 70000 + "\\n")\nsys.stdout.flush()\ntime.sleep(300)\n'
@@ -223,6 +243,7 @@ class TestRunner(unittest.TestCase):
         shutil.copy2("/bin/sleep", wt / "sitl")
         template = tmp / "build_templates" / "bld-0-plane"
         template.mkdir(parents=True)
+        (wt / "template").write_text(str(template))
 
         async def copy(*args):
             return wt
@@ -264,6 +285,68 @@ class TestRunner(unittest.TestCase):
         test, pids, kills, slots = self.run_fake_test(FAKE_AUTOTEST)
         self.assertEqual(test["state"], "SUCCESS")
         self.assert_killed_before_slot_returned(pids, kills, slots)
+
+    def test_runner_kills_namespace_escapee(self):
+        '''a process that left the test's session and sits in the copy through
+        the template's path dies with the test, by its mount namespace (R2)'''
+        test, pids, kills, slots = self.run_fake_test(ESCAPEE_AUTOTEST % {"release": None})
+        self.assertEqual(test["state"], "SUCCESS")
+        self.assert_killed_before_slot_returned(pids, kills, slots)
+
+    @staticmethod
+    def alive(pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def test_namespace_kill_is_per_test(self):
+        '''two tests from one template at once, each with such an escapee: the
+        first test's end kills only its own; the second's dies when it ends'''
+        tmp = self.tmpdir()
+        template = tmp / "build_templates" / "bld-0-plane"
+        template.mkdir(parents=True)
+        release = tmp / "release"
+        wts = {}
+        for test_id, waits in (("plane-1", None), ("plane-2", str(release))):
+            wt = wts[test_id] = tmp / "worktrees" / test_id
+            (wt / "Tools" / "autotest").mkdir(parents=True)
+            (wt / "Tools" / "autotest" / "autotest.py").write_text(ESCAPEE_AUTOTEST % {"release": waits})
+            (wt / "template").write_text(str(template))
+
+        async def copy(test_id, template):
+            return wts[test_id]
+        self.stub_service(tmp, template, copy)
+        for test_id in wts:
+            self.record(test_id)
+
+        async def pids(test_id):
+            deadline = time.monotonic() + 10
+            while not (wts[test_id] / "pids").exists():
+                self.assertLess(time.monotonic(), deadline, f"{test_id} wrote no pids")
+                await asyncio.sleep(0.05)
+            found = [int(x) for x in (wts[test_id] / "pids").read_text().split()]
+            for pid in found:
+                self.addCleanup(self.kill_group, pid)
+            return found
+
+        async def scenario():
+            first = asyncio.create_task(app.run_test_async("plane-1", "Plane", "test.Plane.Fake", "tyr-laboratories",
+                                                           "main", [], [], commit=COMMIT))
+            second = asyncio.create_task(app.run_test_async("plane-2", "Plane", "test.Plane.Fake", "tyr-laboratories",
+                                                            "main", [], [], commit=COMMIT))
+            escapee_2 = (await pids("plane-2"))[1]
+            await first
+            escapee_1 = (await pids("plane-1"))[1]
+            self.wait_gone(escapee_1)
+            self.assertTrue(self.alive(escapee_2), "the first test's end killed the second test's process")
+            release.touch()
+            await second
+            self.wait_gone(escapee_2)
+        asyncio.run(scenario())
+        for test_id in wts:
+            self.assertEqual(app.tests[test_id]["state"], "SUCCESS")
 
     @staticmethod
     def make_template(tmp, script):
