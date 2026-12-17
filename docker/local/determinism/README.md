@@ -524,7 +524,10 @@ its builds and suite listings, with another HOME (`_clean_env` in
 `docker/autotest/app.py`). The service itself and a test's own process run
 with `PYTHONNOUSERSITE=1`, and the harness makes its own environment. A
 `docker exec --user ardupilot` Python command on the hostile replica leaves a
-marker too.
+marker too. Before anything runs, a hostile run asks the service user's Python
+(with `-s`, so that asking cannot load the plant) for its user site: unless
+that is where the user-site plant is mounted and its `usercustomize.py` is
+there, the run is refused (exit 2), as a plant that cannot fire passes any run.
 
 A hostile run refuses another image or manifest than `ap-build-local`'s, so
 recreate it (`up -d --force-recreate`) after rebuilding that image. Never

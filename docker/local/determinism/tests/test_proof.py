@@ -42,6 +42,8 @@ BUILD_ERROR = "x\nBuild error: Build failed: Command timed out\n"
 HOSTILE = "ap-build-hostile"
 HOSTILE_PROFILE = "hostile"
 PLANTED = "['Tools/autotest/autotest.py', 'test.Plane.A']"     # a marker that autotest loaded the plant
+# where the hostile replica's compose file mounts its user-site plant: the service user's user site-packages
+USER_SITE = "/home/ardupilot/.local/lib/python3.10/site-packages"
 SMOKE = ["test.Plane.GetCapabilities", "test.Plane.ThrottleFailsafe", "test.Plane.ExtWindNaNFuzz", "test.Plane.ScriptStats",
          "test.Plane.DeterministicLuaOrder", "test.Plane.MAVFTP", "test.Plane.WatchdogHome", "test.QuadPlane.InitialMode"]
 DET_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -126,7 +128,10 @@ class FakeHost:
     calls and envs log every command and the environment it was given.
     markers holds each container's /tmp/hostile-plant-mavextra.* lines,
     sentinels its /tmp/hostile-plant-run.* files, and plants the line a
-    test's replica run adds to the hostile replica's.
+    test's replica run adds to the hostile replica's. user_sites maps a
+    container to what its service user's Python reports: (its user site,
+    whether usercustomize.py is there), (USER_SITE, True) by default, or an
+    exit status.
     othercpu maps a test to what run_one.sh leaves in /out: (rc or None,
     test.log, {BIN name: bytes}, native-sitl.txt text or None,
     wrapped-sitl.txt text or None).'''
@@ -155,6 +160,7 @@ class FakeHost:
         self.stop_fails = None           # the same for the stress stop at the end of a run
         self.wipe_on = set()             # the hostile replica's /tmp is emptied right after these tests run
         self.templates, self.othercpu = set(), {}
+        self.user_sites = {}
 
     def clear(self):
         del self.calls[:], self.envs[:]
@@ -228,6 +234,10 @@ class FakeHost:
             assert cmd[3:5] == ["sh", "-c"] and "detfix-stress" in cmd[5], cmd
             self.stress = self.start_stress
             return self.done()
+        if cmd[1] == "--user":
+            assert cmd[2] == "ardupilot" and cmd[4:7] == ["python3", "-s", "-c"] and len(cmd) == 8, cmd
+            answer = self.user_sites.get(cmd[3], (USER_SITE, True))
+            return self.done(answer) if isinstance(answer, int) else self.done(0, json.dumps(answer) + "\n")
         container, args = cmd[1], cmd[2:]
         if args == ["sh", "-c", proof.STRESS_STATE]:
             if isinstance(self.state_fails, BaseException):
@@ -1082,6 +1092,34 @@ class RunTest(unittest.TestCase):
         proof.desktop(out, self.out("desk/h4"), "hostile smoke")
         self.assertIn("plant violations: plant markers not read: docker exec ap-build-hostile: exit 1",
                       read(self.out("desk/README.md")).split("## h4", 1)[1])
+
+    def test_user_site_plant_can_fire(self):
+        # WP8 hostile fix, round 1: a hostile run starts only if its user-site plant can fire. The service user's
+        # Python (asked with -s, so that asking cannot load the plant) must read its user site from where the
+        # compose file mounts the plant, and usercustomize.py must be there. Otherwise the run is refused before
+        # anything runs (exit 2, one line): a plant that cannot fire would pass any run
+        self.assertIn(f"- ./user-site:{USER_SITE}:ro\n", read(os.path.join(DET_DIR, "hostile", "docker-compose.hostile.yml")))
+        self.host.results.update({A: GOOD, B: GOOD})
+        other = USER_SITE.replace("python3.10", "python3.12")
+        for name, answer, why in (
+                ("another Python", [other, True], f"the service user's Python reads its user site from {other}"),
+                ("the plant missing", [USER_SITE, False], f"{USER_SITE}/usercustomize.py is missing"),
+                ("the query failed", 125, "could not ask the service user's Python for its user site: exit 125")):
+            with self.subTest(name):
+                self.host.clear()
+                self.host.user_sites[HOSTILE], self.err = answer, io.StringIO()
+                self.assertEqual(self.run_profile("hostile", self.out(name), [A, B]), 2)
+                lines = self.err.getvalue().splitlines()
+                self.assertEqual(len(lines), 1, lines)
+                self.assertRegex(lines[0], f"^proof.py: {HOSTILE}: .*{re.escape(why)}")
+                self.assertEqual(self.host.replica_runs(), [])
+                self.assertNotIn(["exec", HOSTILE, "sh", "-c", proof.PLANT_CLEAR], [c[1:] for c in self.host.calls])
+        self.host.clear()
+        self.host.user_sites[HOSTILE] = [USER_SITE, True]
+        self.assertEqual(self.run_profile("hostile", self.out("fires"), [A, B]), 0)
+        asked = [n for n, c in enumerate(self.host.calls) if c[1:4] == ["exec", "--user", "ardupilot"]]
+        self.assertEqual([self.host.calls[n][4:8] for n in asked], [[HOSTILE, "python3", "-s", "-c"]])
+        self.assertLess(asked[0], self.host.run_indices()[0])          # before the warm-up
 
     def test_listing_marker_is_violation(self):
         # WP8 hostile fix: the service's suite listings run in its clean environment, as its builds do, so no

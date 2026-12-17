@@ -59,18 +59,20 @@ hostile runs 16 at a time on the hostile replica (hostile/, port 8001), which
 must run the local replica's image and manifest (H40); its plants (for
 pymavlink and the user site) leave markers, and every marker (an empty or
 unreadable one included) is a violation (exit 1): no service process may load
-a plant. The markers live on a tmpfs that a stop or restart empties, so they
-are read whenever a window ends, stopped early included, and each reading is
-merged with the run's earlier ones, never replacing them; a reading that
-fails, by a non-zero exit or an error, is a violation. A reading that covers
-batches whose markers were never stored (a window's warm-up and the tests it
-started) needs the run's sentinel, written before each invocation's warm-up,
-to be there still; if it is gone, their markers were lost, a violation (N1).
-othercpu runs SMOKE_SUBSET by default, 4 at a time, each test in a throwaway
-ap-build-local:latest container with SITL under qemu-aarch64 -cpu max
-(othercpu/run_one.sh), on the template the warm-up built; its row is LOST
-unless the watcher saw SITL under the wrapper and never saw it running
-natively.
+a plant. Before anything runs, the service user's Python must read its user
+site from where the user-site plant is mounted, and the plant must be there;
+otherwise the run is refused (exit 2). The markers live on a tmpfs that a stop
+or restart empties, so they are read whenever a window ends, stopped early
+included, and each reading is merged with the run's earlier ones, never
+replacing them; a reading that fails, by a non-zero exit or an error, is a
+violation. A reading that covers batches whose markers were never stored (a
+window's warm-up and the tests it started) needs the run's sentinel, written
+before each invocation's warm-up, to be there still; if it is gone, their
+markers were lost, a violation (N1). othercpu runs SMOKE_SUBSET by default, 4
+at a time, each test in a throwaway ap-build-local:latest container with SITL
+under qemu-aarch64 -cpu max (othercpu/run_one.sh), on the template the warm-up
+built; its row is LOST unless the watcher saw SITL under the wrapper and never
+saw it running natively.
 
 Run directory (compare.py's layout, H39):
   DIR/run.json      label, profile, commit, ref, api, container, image_id,
@@ -162,6 +164,13 @@ SENTINEL_CHECK = 'if [ -f "$1" ]; then echo present; else echo absent; fi'
 PLANT_READ = (f'for f in {MARKERS}*; do [ -e "$f" ] || continue; grep -q "[^[:space:]]" "$f"; r=$?; '
               'if [ $r -eq 1 ]; then echo "empty marker $f"; elif [ $r -ne 0 ]; then echo "unreadable marker $f"; '
               'else awk 1 "$f" || echo "unreadable marker $f"; fi; done; exit 0')
+# The user-site plant: hostile/docker-compose.hostile.yml mounts hostile/user-site here, as the service user's user
+# site-packages for the image's Python. The service user's Python is asked, with -s so that asking cannot load the
+# plant, for its user site and whether the plant's usercustomize.py is there.
+SERVICE_USER = "ardupilot"
+USER_SITE = "/home/ardupilot/.local/lib/python3.10/site-packages"
+USER_SITE_QUERY = ("import json, os, site; s = site.getusersitepackages(); "
+                   "print(json.dumps([s, os.path.isfile(os.path.join(s, 'usercustomize.py'))]))")
 
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
 FULL_TEST = re.compile(r"test\.(Plane|QuadPlane)\.\w+")
@@ -730,6 +739,27 @@ def _sentinel_seen(container, sentinel):
     return why or f"the check reported {word!r}"
 
 
+def _check_user_site_plant(p):
+    '''The hostile replica's user-site plant can fire: its service user's
+    Python reads its user site from USER_SITE, where the plant is mounted, and
+    the plant's usercustomize.py is there. A plant that cannot fire leaves no
+    marker whatever runs, so the run is refused instead.'''
+    why, text = _failed([DOCKER, "exec", "--user", SERVICE_USER, p.container, "python3", "-s", "-c",
+                         USER_SITE_QUERY])
+    try:
+        site, present = json.loads(text) if not why else (None, None)
+    except (ValueError, TypeError):
+        site, present = None, None
+    if not isinstance(site, str) or not isinstance(present, bool):
+        raise Refused(f"{p.container}: could not ask the service user's Python for its user site: "
+                      f"{why or 'it printed ' + repr(text.strip())}")
+    if site != USER_SITE:
+        raise Refused(f"{p.container}: the user-site plant is at {USER_SITE}, but the service user's Python reads "
+                      f"its user site from {site}, so the plant cannot fire")
+    if not present:
+        raise Refused(f"{p.container}: the user-site plant cannot fire: {USER_SITE}/usercustomize.py is missing")
+
+
 def _plant_start(p, out, meta, resume):
     '''Before a hostile invocation's warm-up: a new run clears the markers
     and sentinels left on the replica; a resumed one reads the markers of any
@@ -1052,6 +1082,8 @@ def run_profile(profile: str, commit: str, ref: str, out: str, tests: list[str],
             if resume and (meta["image_id"], meta["manifest_sha256"]) != identity:
                 raise Refused(f"cannot resume {out}: the run's image is {meta['image_id']} with manifest "
                               f"{meta['manifest_sha256']}, the replica's {identity[0]} with {identity[1]} (H40)")
+            if p.name == HOSTILE:
+                _check_user_site_plant(p)
             _note_interrupted(out, meta, done)
             if p.name == HOSTILE:
                 _plant_start(p, out, meta, resume)
