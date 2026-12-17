@@ -25,6 +25,7 @@ import unittest
 from unittest import mock
 
 import compare
+import gate
 import proof
 from tests.test_compare import ID, IMG, MANIFEST, make_run
 from tests.test_replica import FakeAPI
@@ -149,6 +150,8 @@ class FakeHost:
         self.markers, self.plants, self.markers_readable = {}, {}, True
         self.sentinels, self.read_raises = {}, None     # read_raises: what the plant read raises
         self.sentinel_fails = None       # what the sentinel check raises, or the exit status it gives
+        self.state_fails = None          # what the stress check before a run raises, or docker's exit status
+        self.stop_fails = None           # the same for the stress stop at the end of a run
         self.wipe_on = set()             # the hostile replica's /tmp is emptied right after these tests run
         self.templates, self.othercpu = set(), {}
 
@@ -225,15 +228,23 @@ class FakeHost:
             self.stress = self.start_stress
             return self.done()
         container, args = cmd[1], cmd[2:]
-        if args == ["pgrep", "-f", "detfix-stress"]:
-            return self.done(0 if self.stress else 1)
+        if args == ["sh", "-c", proof.STRESS_STATE]:
+            if isinstance(self.state_fails, BaseException):
+                raise self.state_fails
+            if self.state_fails is not None:
+                return self.done(self.state_fails)
+            return self.done(0, "running\n" if self.stress else "none\n")
+        if args == ["sh", "-c", proof.STRESS_STOP]:
+            if isinstance(self.stop_fails, BaseException):
+                raise self.stop_fails
+            if self.stop_fails is not None:
+                return self.done(self.stop_fails)
+            word, self.stress = ("stopped" if self.stress else "none"), False
+            return self.done(0, word + "\n")
         if args == ["pgrep", "-c", "-f", "done detfix-stress"]:
             return self.done(0 if self.stress else 1, f"{self.nproc if self.stress else 0}\n")
         if args == ["nproc"]:
             return self.done(0, f"{self.nproc}\n")
-        if args == ["pkill", "-f", "detfix-stress"]:
-            rc, self.stress = (0 if self.stress else 1), False
-            return self.done(rc)
         if args == ["cat", "/proc/sys/kernel/randomize_va_space"]:
             return self.done(0, self.aslr)
         if args == ["cat", "/sys/fs/cgroup/cpu.max"]:
@@ -656,7 +667,7 @@ class RunTest(unittest.TestCase):
         stress = self.host.index(["exec", "-d", "ap-build-local", "sh", "-c"])
         self.assertLess(warmup_run, stress)
         self.assertLess(stress, first_test)
-        self.assertLess(first_test, self.host.index(["exec", "ap-build-local", "pkill", "-f", "detfix-stress"]))
+        self.assertLess(first_test, self.host.index(["exec", "ap-build-local", "sh", "-c", proof.STRESS_STOP]))
         self.assertFalse(self.host.stress)
         meta = json.loads(read(os.path.join(self.out("sat"), "run.json")))
         self.assertEqual((meta["concurrency"], meta["stress"], meta["cpus"]), (16, True, None))
@@ -694,6 +705,39 @@ class RunTest(unittest.TestCase):
         self.assertEqual(self.run_profile("throttled", self.out("thr3"), [A]), 1)
         self.assertEqual(meta_of(self.out("thr3"))["load_problems"],
                          ["ap-build-local: the quota was not in place at the end of the run (cpu.max 'max 100000')"])
+
+    def test_stress_check_before_run(self):
+        # O1: docker's own failures exit 1 with nothing printed, as pgrep finding no process does. The container
+        # now reports the stress state in a word, so a failed check before a run is no "no stress": the run is
+        # refused (exit 2, one line, nothing run)
+        self.host.results[A] = GOOD
+        self.host.state_fails = 1
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            self.assertEqual(proof.run_profile("quiet", SHA, "fcpm/x", self.out("start"), [A]), 2)
+        self.assertEqual(err.getvalue().splitlines(),
+                         ["proof.py: ap-build-local: could not verify that no stress is running: docker exec: exit 1"])
+        self.assertEqual(self.host.replica_runs(), [])
+
+    def test_stress_check_at_end(self):
+        # O1: at the end of a run, a failed stress check is a load problem naming its cause, so the run exits 1:
+        # quiet, whose whole end check it is, and saturated, where it is not "the stress was not running"
+        self.host.results[A] = GOOD
+        for profile in ("quiet", "saturated"):
+            with self.subTest(profile):
+                self.host.stop_fails, self.host.stress = 1, False
+                out = self.out(profile)
+                self.assertEqual(self.run_profile(profile, out, [A]), 1)
+                self.assertEqual(meta_of(out)["load_problems"], [
+                    "ap-build-local: could not verify the stress state at the end of the run: docker exec: exit 1"])
+
+    def test_restore_unverifiable(self):
+        # O1: restore does not claim the stress gone when the stop could not be checked
+        self.host.stress, self.host.stop_fails = True, 1
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            self.assertEqual(proof.main(["restore"]), 1)
+        self.assertIn("proof.py: ap-build-local: could not verify the stress state: docker exec: exit 1", err.getvalue())
 
     def test_run_lost_and_resume(self):
         self.host.results.update({
@@ -760,7 +804,7 @@ class RunTest(unittest.TestCase):
         self.assertEqual(self.run_profile("saturated", out, [A], resume=True), 0)
         self.assertEqual(meta_of(out)["load_problems"], [])
         self.assertTrue(meta_of(out)["finished_utc"])
-        self.assertFalse([c for c in self.host.calls if "pkill" in c])
+        self.assertFalse([c for c in self.host.calls if proof.STRESS_STOP in c])
         # N3: a run killed after its last row (its end check never ran): its rows' load is unverified, so the
         # run exits 1 and says why. What removing the killed invocation's load finds (here nothing, as
         # proof.py restore ran first) is not held against the run: its window is unverified already
@@ -898,7 +942,7 @@ class RunTest(unittest.TestCase):
         with mock.patch.object(proof, "LOAD_CHECK_S", 0):
             self.assertEqual(self.run_profile("saturated", out, [A]), 2)
         self.assertEqual(self.host.replica_runs(), [WARM])
-        self.assertIn(["exec", "ap-build-local", "pkill", "-f", "detfix-stress"], [c[1:] for c in self.host.calls])
+        self.assertIn(["exec", "ap-build-local", "sh", "-c", proof.STRESS_STOP], [c[1:] for c in self.host.calls])
         self.host.start_stress = True
         self.assertEqual(self.run_profile("saturated", out, [A], resume=True), 0)
         for name, values in (("quota not read back", {"quota_applies": False}), ("update fails", {"update_rc": 1})):
@@ -1006,11 +1050,17 @@ class RunTest(unittest.TestCase):
         # and a finished hostile run with no plant record fails: plant_violations must be present and empty
         drop_meta(out, "plant_violations")
         self.assertEqual(self.run_profile("hostile", out, [A], resume=True), 1)
-        # markers that cannot be read fail the run (exit 1), never pass it
+        # markers that cannot be read fail the run (exit 1), never pass it; the run stays unfinished until a resume
+        # reads its window (I1), and is then delivered with the failed read named
         self.host.markers_readable = False
         out = self.out("h4")
         self.assertEqual(self.run_profile("hostile", out, [A]), 1)
         self.assertEqual(len(meta_of(out)["plant_violations"]), 1)
+        self.host.markers_readable = True
+        self.assertEqual(self.run_profile("hostile", out, [A], resume=True), 1)
+        proof.desktop(out, self.out("desk/h4"), "hostile smoke")
+        self.assertIn("plant violations: plant markers not read: docker exec ap-build-hostile: exit 1",
+                      read(self.out("desk/README.md")).split("## h4", 1)[1])
 
     def main(self, argv):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -1300,6 +1350,78 @@ class RunTest(unittest.TestCase):
         self.host.results[B], self.host.crash_on = GOOD, {B}
         self.assertEqual(self.main(argv(out) + ["--resume"]), 3)
         self.assertEqual((meta_of(out)["finished_utc"], meta_of(out)["windows"][1]["rows"]), (None, [B]))
+
+    def test_unread_window_resumed(self):
+        # I1: finished_utc is set only when no window is pending. The plant read fails at the window's end and
+        # again at the finish, the sentinel still there: the run exits 1 unfinished, and desktop refuses it with
+        # the --resume hint. A resume with the read working, no rows left, reads the window and finishes: exit 1
+        # (the failed read stays a violation), and desktop delivers the lane naming it
+        argv = self.hostile_a_then_b()
+        undecodable = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        for name, field, value, violation in (
+                ("exit1", "markers_readable", False, "plant markers not read: docker exec ap-build-hostile: exit 1"),
+                ("undecodable", "read_raises", undecodable,          # F1 (2)'s read
+                 "plant markers not read: docker exec ap-build-hostile: UnicodeDecodeError: 'utf-8' codec can't decode "
+                 "byte 0xff in position 0: invalid start byte")):
+            with self.subTest(name):
+                saved = getattr(self.host, field)
+                setattr(self.host, field, value)
+                out = self.out(name)
+                self.assertEqual(self.main(argv(out)), 1)
+                self.assertEqual((meta_of(out)["finished_utc"], [w["plants"] for w in meta_of(out)["windows"]]),
+                                 (None, [None]))
+                err = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    self.assertEqual(proof.main(["desktop", out, self.out(f"desk/{name}"), "--lane", name]), 2)
+                self.assertTrue(err.getvalue().rstrip().endswith("--resume it"), err.getvalue())
+                setattr(self.host, field, saved)
+                self.assertEqual(self.main(argv(out) + ["--resume"]), 1)
+                self.assertTrue(meta_of(out)["finished_utc"])
+                self.assertEqual([w["plants"] for w in meta_of(out)["windows"]], ["read"])
+                self.assertEqual(meta_of(out)["plant_violations"], [violation])
+                self.assertIn("plant violations: " + violation, self.lane(out, name))
+        # a run.json that holds a pending window beside a finished_utc (written before this rule) is resolved
+        # by a resume with no rows left as well, and then delivered
+        self.host.markers_readable = False
+        out = self.out("legacy")
+        self.assertEqual(self.main(argv(out)), 1)
+        set_meta(out, finished_utc="2026-12-16T00:00:00Z")
+        self.host.markers_readable = True
+        self.assertEqual(self.main(argv(out) + ["--resume"]), 1)
+        self.assertEqual([w["plants"] for w in meta_of(out)["windows"]], ["read"])
+        self.assertIn("plant violations: plant markers not read", self.lane(out, "legacy"))
+
+    def test_gate_delivers_resumed_run(self):
+        # I1: gate.py --desk delivers each run that exits 0 or 1 (J8). Here the hostile run's plant reads fail
+        # and it is resumed, the read working, before the gate delivers it: the gate delivers both runs and fails
+        # on the failed read (exit 1), not exit 2 through desktop's refusal
+        sample = self.out("sample.txt")
+        with open(sample, "w", encoding="utf-8") as f:
+            f.write(f"{A}\n{B}\n")
+        self.host.results.update({A: GOOD, B: GOOD})
+        real = proof.run_profile
+
+        def run_profile(profile, commit, ref, out, tests):
+            if profile != HOSTILE_PROFILE:
+                return real(profile, commit, ref, out, tests)
+            self.host.markers_readable = False
+            self.assertEqual(real(profile, commit, ref, out, tests), 1)
+            self.host.markers_readable = True
+            return real(profile, commit, ref, out, tests, resume=True)
+
+        desk = self.out("desk")
+        argv = ["--commit", SHA, "--ref", "fcpm/x", "--out", self.out("gate"), "--sample", sample,
+                "--desk", os.path.join(desk, "gate-{profile}"), "--lane", "gate, {profile}"]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(proof, "list_tests", lambda commit: [A, B]), \
+                mock.patch.object(proof, "run_profile", run_profile), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = gate.main(argv)
+        not_read = "plant markers not read: docker exec ap-build-hostile: exit 1"
+        self.assertEqual(rc, 1, stderr.getvalue()[-500:])
+        self.assertTrue(stdout.getvalue().splitlines()[-1].startswith("GATE: FAIL: "), stdout.getvalue())
+        self.assertIn("pymavlink plant executed: " + not_read, stdout.getvalue().splitlines()[-1])
+        self.assertIn("plant violations: " + not_read, read(os.path.join(desk, "README.md")).split("## gate-hostile", 1)[1])
 
     def test_plant_record_checked(self):
         # N1: a resumed hostile run.json needs its sentinel's name and a valid plants record for each window

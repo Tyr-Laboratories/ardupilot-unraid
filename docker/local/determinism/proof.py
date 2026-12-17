@@ -12,12 +12,13 @@ proof.py tests --commit SHA --out FILE
     Exit 0 ok; 1 if the listing fails; 2 for a usage error.
 proof.py run --profile P --commit SHA --ref REF --out DIR [--tests-from FILE] [--resume]
     Checks that the profile's replica is ready (J11), idle, without a CPU
-    quota or stress, and with kernel.randomize_va_space 2 (H41); keeps the
-    Mac awake (caffeinate); builds the commit with an unloaded
-    test.Plane.GetCapabilities, the warm-up (H12), which is never a row; for
-    a profile that runs 16 at a time, requires the warm-up's log to report 16
-    usable SITL slots; applies the profile's load and checks that it is
-    there; then runs each test as its own batch, at most the profile's
+    quota or stress (as the container reports it in a word: a docker failure
+    never reads as no stress, O1), and with kernel.randomize_va_space 2
+    (H41); keeps the Mac awake (caffeinate); builds the commit with an
+    unloaded test.Plane.GetCapabilities, the warm-up (H12), which is never a
+    row; for a profile that runs 16 at a time, requires the warm-up's log to
+    report 16 usable SITL slots; applies the profile's load and checks that
+    it is there; then runs each test as its own batch, at most the profile's
     concurrency at a time, fetches it and records its row. FILE holds one
     full test name per line. Each invocation's window is in run.json from
     before its warm-up (a new run's from when its warm-up has a verdict):
@@ -31,7 +32,9 @@ proof.py run --profile P --commit SHA --ref REF --out DIR [--tests-from FILE] [-
     that never finished, once the replica is idle, removing the load a
     window that died left. A resume's window write clears finished_utc; one
     that ends before its first batch, its window no longer pending, puts it
-    back.
+    back. finished_utc is set only when no window is pending (I1): with no
+    rows left, a resume reads a window's plants still pending, or notes an
+    interrupted window, then finishes.
     The exit, a resume's included, is what DIR/run.json records: 0 when every
     row is SUCCESS, FAILURE or ERROR, the run finished (finished_utc) and it
     recorded no load problem (and, for hostile, no plant violation); 1
@@ -139,6 +142,13 @@ STRESS = ('i=0; while [ $i -lt $(nproc) ]; do sh -c "while :; do :; done" ' + ST
           + ' & i=$((i+1)); done; wait')
 NO_QUOTA = "max 100000"
 STRESS_WORKER = "done " + STRESS_TAG     # a stress worker's args, not the loop that starts them
+# The stress's state as the container itself reports it, in one word (O1): docker's own failures exit 1 with
+# nothing printed, as pgrep and pkill do when nothing matches, so an exit status alone never says "no stress".
+# The [d] keeps the pattern from matching the shell that runs it.
+STRESS_STATE = (f'pgrep -f "[{STRESS_TAG[0]}]{STRESS_TAG[1:]}" >/dev/null; r=$?; if [ $r -eq 0 ]; then echo running; '
+                'elif [ $r -eq 1 ]; then echo none; else echo "pgrep exit $r"; fi')
+STRESS_STOP = (f'pkill -f "[{STRESS_TAG[0]}]{STRESS_TAG[1:]}"; r=$?; if [ $r -eq 0 ]; then echo stopped; '
+               'elif [ $r -eq 1 ]; then echo none; else echo "pkill exit $r"; fi')
 LOAD_CHECK_S, LOAD_POLL_S = 60, 0.5      # how long the stress may take to start (not a verdict)
 SLOTS = 16                                # usable SITL slots for the profiles that run 16 at a time
 MAX_SITL_INSTANCES = "19"                 # the replica's pool: 19, less banned slots 0, 8 and 9
@@ -380,7 +390,7 @@ def _deliverable(run_dir):
     windows = meta.get("windows")
     if not _windows_ok(windows, meta.get("tests") or [], meta.get("profile") == HOSTILE):
         raise Refused(f"cannot deliver {run_dir}: run.json has no valid windows record")
-    pending = sum(1 for w in windows if w["end_check"] is None or ("plants" in w and w["plants"] is None))
+    pending = len(_pending(windows))
     if pending:
         raise Refused(f"cannot deliver {run_dir}: it has not finished ({pending} window(s) in run.json still pending); "
                       f"--resume it")
@@ -499,6 +509,17 @@ def _check_idle(p):
         raise Refused(f"{p.api}: running_count {running}: the replica is not idle")
 
 
+def _stress_state(container, script):
+    '''(the word the container reports, "") for STRESS_STATE ("running" or
+    "none") or STRESS_STOP ("stopped" or "none"); (None, the cause) when
+    docker or the check gave no such word (O1).'''
+    why, text = _failed([DOCKER, "exec", container, "sh", "-c", script])
+    word = text.strip()
+    if not why and word in ("running", "stopped", "none"):
+        return word, ""
+    return None, (f"docker exec: {why}" if why else f"the check reported {word!r}")
+
+
 def _check_replica(p):
     '''The profile's replica is ready (J11) and idle, has no CPU quota and no
     stress running, and randomizes address spaces (H41).'''
@@ -506,10 +527,11 @@ def _check_replica(p):
     nano = _docker("inspect", "-f", "{{.HostConfig.NanoCpus}}", p.container)
     if nano != "0":
         raise Refused(f"{p.container}: a CPU quota is set (NanoCpus {nano}); run proof.py restore")
-    rc = _run([DOCKER, "exec", p.container, "pgrep", "-f", STRESS_TAG]).returncode
-    if rc != 1:
-        raise Refused(f"{p.container}: " + ("the stress is running; run proof.py restore" if rc == 0
-                                            else f"pgrep -f {STRESS_TAG}: exit {rc}"))
+    state, why = _stress_state(p.container, STRESS_STATE)
+    if state is None:
+        raise Refused(f"{p.container}: could not verify that no stress is running: {why}")
+    if state == "running":
+        raise Refused(f"{p.container}: the stress is running; run proof.py restore")
     aslr = _docker("exec", p.container, "cat", "/proc/sys/kernel/randomize_va_space")
     if not aslr_ok(aslr):
         raise Refused(f"{p.container}: kernel.randomize_va_space is {aslr!r}, not 2 (H41)")
@@ -806,16 +828,17 @@ def _recreate(container):
 
 def _unload(p):
     '''Remove the profile's load; returns what was wrong with it: a stress
-    not running, or running without the profile's, and a quota that was not
-    in place before the recreate (O1) or is left after it.'''
+    not running, running without the profile's, or whose state could not be
+    checked (O1), and a quota that was not in place before the recreate or
+    is left after it.'''
     problems = []
-    rc = _run([DOCKER, "exec", p.container, "pkill", "-f", STRESS_TAG]).returncode
-    if p.stress and rc != 0:
-        problems.append(f"{p.container}: the stress was not running at the end of the run (pkill exit {rc})")
-    elif not p.stress and rc == 0:
+    state, why = _stress_state(p.container, STRESS_STOP)
+    if state is None:
+        problems.append(f"{p.container}: could not verify the stress state at the end of the run: {why}")
+    elif p.stress and state != "stopped":
+        problems.append(f"{p.container}: the stress was not running at the end of the run (pkill exit 1)")
+    elif not p.stress and state == "stopped":
         problems.append(f"{p.container}: a stress was running during a run without one")
-    elif rc not in (0, 1):
-        problems.append(f"{p.container}: pkill -f {STRESS_TAG}: exit {rc}")
     if p.cpus is not None:
         proc = _run([DOCKER, "exec", p.container, "cat", "/sys/fs/cgroup/cpu.max"])
         got, rc = proc.stdout.strip(), proc.returncode
@@ -828,8 +851,8 @@ def _unload(p):
 
 def restore() -> int:
     '''proof.py restore: no stress and no CPU quota left on ap-build-local.'''
-    rc = _run([DOCKER, "exec", LOCAL, "pkill", "-f", STRESS_TAG]).returncode
-    problems = [] if rc in (0, 1) else [f"{LOCAL}: pkill -f {STRESS_TAG}: exit {rc}"]
+    state, why = _stress_state(LOCAL, STRESS_STOP)
+    problems = [] if state is not None else [f"{LOCAL}: could not verify the stress state: {why}"]
     if _quota_left(LOCAL):
         problems += _recreate(LOCAL)
     for problem in problems:
@@ -866,6 +889,12 @@ def _windows_ok(windows, tests, hostile):
         and isinstance(w["load_problems"], list) and all(isinstance(problem, str) for problem in w["load_problems"])
         and (not hostile or w["plants"] in (None, "read", "lost"))
         for w in windows)
+
+
+def _pending(windows):
+    '''The windows whose end check, or for hostile plant reading, is not yet
+    recorded: while any is, the run is not finished (I1).'''
+    return [w for w in windows if w["end_check"] is None or ("plants" in w and w["plants"] is None)]
 
 
 def _open_run(out, meta, resume):
@@ -962,18 +991,20 @@ def _end_window(p, out, meta, window, loaded, finished=None):
             print(f"proof.py: {problem}", file=sys.stderr)
         if window is not None:
             window.update(end_check="done", load_problems=counted)
-            if finished and not window["rows"] and window.get("plants", "") is not None:
+            if finished and not window["rows"] and not _pending(meta["windows"]):
                 meta["finished_utc"] = finished
             _record_load(out, meta, counted)
 
 
 def _finish(p, out, meta):
-    '''finished_utc; for hostile, the markers of any window no reading stored
-    yet (its invocation died first, or its reading failed) are read before
-    (N1).'''
+    '''finished_utc, set only when no window is pending (I1); for hostile,
+    the markers of any window no reading stored yet (its invocation died
+    first, or its reading failed) are read before (N1). While a reading
+    still fails, the run stays unfinished, and a resume reads it again.'''
     if p.name == HOSTILE and any(window.get("plants") is None for window in meta["windows"]):
         _plant_check(p, out, meta)
-    meta["finished_utc"] = _utc()
+    if not _pending(meta["windows"]):
+        meta["finished_utc"] = _utc()
     _write_meta(out, meta)
 
 
@@ -999,8 +1030,8 @@ def run_profile(profile: str, commit: str, ref: str, out: str, tests: list[str],
     todo = tests_to_run(tests, done)
     if not todo:
         print(f"proof.py: {out}: every test has a verdict", file=sys.stderr)
-        if not meta.get("finished_utc"):
-            # the invocation that ran the last rows stopped before finished_utc (N2-N4)
+        if not meta.get("finished_utc") or _pending(meta["windows"]):
+            # the invocation that ran the last rows stopped before finished_utc (N2-N4), or a window is pending (I1)
             try:
                 _check_idle(p)
             except Refused as e:

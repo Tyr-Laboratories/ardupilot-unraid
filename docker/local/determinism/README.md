@@ -405,7 +405,10 @@ proof.py desktop RUN_DIR DEST --lane TEXT
 - `run` first requires the profile's replica to be ready, idle
   (`running_count` 0), without a CPU quota (`NanoCpus` 0) and without the
   stress running, with `kernel.randomize_va_space` 2; otherwise it exits 2
-  without a row. It then builds the commit with the unloaded warm-up; a
+  without a row. The container reports the stress state in a word, so a
+  docker failure (exit 1, nothing printed) never reads as "no stress": a
+  check that gives no word refuses the run, and at the end of a run it is a
+  load problem. It then builds the commit with the unloaded warm-up; a
   16-at-a-time profile also needs the warm-up's log to report 16 usable SITL
   slots. It applies the profile's load and checks that it is there (one stress
   worker per CPU; cpu.max `200000 100000`), else removes it and exits 2. Then
@@ -423,7 +426,10 @@ proof.py desktop RUN_DIR DEST --lane TEXT
     that window never stored. A resume clears `finished_utc` in the write
     that records its window, so a run is never finished while that window
     is pending; one that ends before its first batch, its window no longer
-    pending, leaves the run as finished as it found it.
+    pending, leaves the run as finished as it found it. `finished_utc` is
+    set only when no window is pending: while a window's plant reading keeps
+    failing the run stays unfinished, and a resume with no rows left reads
+    it again (and notes an interrupted window), then finishes.
   - Deliver every run that exits 0 or 1, since a LOST row is evidence too (J8):
     `...; r=$?; [ $r -le 1 ] && python3 $DET/proof.py desktop ...`.
 - `restore` stops the stress and removes a CPU quota left on `ap-build-local`
