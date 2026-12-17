@@ -34,6 +34,10 @@ A, B, C, D, E = "test.Plane.A", "test.QuadPlane.B", "test.Plane.C", "test.Plane.
 WARM = "test.Plane.GetCapabilities"
 GOOD = ("SUCCESS", ID + "\n", {"00000001.BIN": b"g"})
 BUILD_ERROR = "x\nBuild error: Build failed: Command timed out\n"
+HOSTILE = "ap-build-hostile"
+SMOKE = ["test.Plane.GetCapabilities", "test.Plane.ThrottleFailsafe", "test.Plane.ExtWindNaNFuzz", "test.Plane.ScriptStats",
+         "test.Plane.DeterministicLuaOrder", "test.Plane.MAVFTP", "test.Plane.WatchdogHome", "test.QuadPlane.InitialMode"]
+DET_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def read(path):
@@ -51,7 +55,11 @@ class FakeHost:
     '''docker and replica.py as proof._run calls them. results maps a test to
     (the service's STATE, its test.log text or None for none, {BIN name:
     bytes}); "replica.py fetch" writes them in replica.py's fetch layout.
-    calls and envs log every command and the environment it was given.'''
+    calls and envs log every command and the environment it was given.
+    markers holds each container's /tmp/hostile-plant-mavextra.* lines, and
+    plants the line a test's replica run adds to the hostile replica's.
+    othercpu maps a test to what run_one.sh leaves in /out: (rc or None,
+    test.log, {BIN name: bytes}, native-sitl.txt text or None).'''
 
     def __init__(self, results):
         self.reset(results)
@@ -63,14 +71,17 @@ class FakeHost:
         self.stress = False
         self.start_stress = True         # docker exec -d really starts the stress
         self.recreate_restores = True    # docker compose up --force-recreate drops the quota
-        self.images = {"ap-build-local": IMG}
-        self.manifests = {"ap-build-local": MANIFEST}
+        self.images = {"ap-build-local": IMG, HOSTILE: IMG}
+        self.manifests = {"ap-build-local": MANIFEST, HOSTILE: MANIFEST}
+        self.latest = (IMG, MANIFEST)    # ap-build-local:latest's ID and manifest sha256
+        self.markers, self.plants, self.markers_readable = {}, {}, True
+        self.templates, self.othercpu = set(), {}
 
     def __call__(self, argv, **kwargs):
         self.calls.append(list(argv))
         self.envs.append(kwargs.get("env"))
         if list(argv[:2]) == [sys.executable, proof.REPLICA]:
-            return self.replica(list(argv[6:]))
+            return self.replica(list(argv[6:]), argv[5])
         assert argv[0] == proof.DOCKER, argv
         return self.docker(list(argv[1:]))
 
@@ -78,10 +89,12 @@ class FakeHost:
     def done(rc=0, out=""):
         return subprocess.CompletedProcess([], rc, out)
 
-    def replica(self, cmd):
+    def replica(self, cmd, container):
         if cmd[0] == "run":
             test, batch = cmd[cmd.index("--tests") + 1], cmd[cmd.index("--batch-id") + 1]
             self.batches[batch] = test
+            if container == HOSTILE and test in self.plants:
+                self.markers.setdefault(HOSTILE, []).append(self.plants[test])
             state = self.results[test][0]
             return self.done(0 if state == "SUCCESS" else 1, f"{test}\t{state}\n")
         assert cmd[0] == "fetch" and cmd[2] == "--dest", cmd
@@ -105,6 +118,14 @@ class FakeHost:
             return self.done()
         if cmd[0] == "inspect":
             return self.done(0, (self.nano if cmd[2] == "{{.HostConfig.NanoCpus}}" else self.images[cmd[3]]) + "\n")
+        if cmd[0] == "image":
+            assert cmd[1:] == ["inspect", "-f", "{{.Id}}", "ap-build-local:latest"], cmd
+            return self.done(0, self.latest[0] + "\n")
+        if cmd[0] == "run":
+            if cmd[1:4] == ["--rm", "--entrypoint", "sha256sum"]:
+                assert cmd[4:] == ["ap-build-local:latest", "/etc/ardupilot/image-manifest.txt"], cmd
+                return self.done(0, f"{self.latest[1]}  /etc/ardupilot/image-manifest.txt\n")
+            return self.run_one(cmd)
         if cmd[0] == "update":
             cpus = int(cmd[2])
             self.nano, self.cpu_max = str(cpus * 1000000000), f"{cpus * 100000} 100000"
@@ -126,7 +147,27 @@ class FakeHost:
             return self.done(0, self.cpu_max + "\n")
         if args == ["sha256sum", "/etc/ardupilot/image-manifest.txt"]:
             return self.done(0, f"{self.manifests[container]}  /etc/ardupilot/image-manifest.txt\n")
+        if args == ["sh", "-c", "rm -f /tmp/hostile-plant-mavextra.*"]:
+            self.markers[container] = []
+            return self.done()
+        if args == ["sh", "-c", "cat /tmp/hostile-plant-mavextra.* 2>/dev/null; exit 0"]:
+            return self.done(0, "".join(self.markers.get(container, []))) if self.markers_readable else self.done(1)
+        if args[:2] == ["test", "-x"]:
+            return self.done(0 if args[2] in self.templates else 1)
         raise AssertionError(f"unexpected docker command: {cmd}")
+
+    def run_one(self, cmd):
+        '''docker run ... run_one.sh TEMPLATE TEST WRAPPER: write what the script leaves in /out.'''
+        out = next(v[:-len(":/out")] for v in cmd if v.endswith(":/out"))
+        rc, log, bins, native = self.othercpu[cmd[-2]]
+        write(os.path.join(out, "test.log"), log.encode())
+        if rc is not None:
+            write(os.path.join(out, "rc"), f"{rc}\n".encode())
+        if native is not None:
+            write(os.path.join(out, "native-sitl.txt"), native.encode())
+        for name, data in bins.items():
+            write(os.path.join(out, "dataflash", name), data)
+        return self.done()
 
     def run_indices(self):
         '''Where each "replica.py run" is in calls.'''
@@ -176,6 +217,17 @@ class ProofTest(unittest.TestCase):
         self.assertEqual(proof.PROFILES["quiet"], proof.Profile("quiet", 4, False, None, API, "ap-build-local"))
         self.assertEqual(proof.PROFILES["saturated"], proof.Profile("saturated", 16, True, None, API, "ap-build-local"))
         self.assertEqual(proof.PROFILES["throttled"], proof.Profile("throttled", 16, False, 2, API, "ap-build-local"))
+
+    def test_profiles_extra(self):
+        # T25c's two profiles
+        self.assertEqual(proof.PROFILES["hostile"],
+                         proof.Profile("hostile", 16, False, None, "http://127.0.0.1:8001/autotest/api/", HOSTILE))
+        self.assertEqual(proof.PROFILES["othercpu"],
+                         proof.Profile("othercpu", 4, False, None, API, "ap-build-local", wrapper="qemu-aarch64 -cpu max"))
+
+    def test_smoke_subset(self):
+        # othercpu's default test set
+        self.assertEqual(proof.SMOKE_SUBSET, SMOKE)
 
     def test_window(self):
         tests = [f"test.Plane.T{n:02d}" for n in range(40)]
@@ -483,6 +535,109 @@ class RunTest(unittest.TestCase):
         del self.host.calls[:]
         self.assertEqual(self.run_profile("quiet", out, [A, B, C, D, E], resume=True), 0)
         self.assertEqual(self.host.calls, [])
+
+    def test_plants(self):
+        # the service's own suite listing (python3 -c <snippet> <vehicle>) may load the plant; nothing else may
+        self.assertEqual(proof.plant_violations(["['-c', 'Plane']\n", "['Tools/autotest/autotest.py', 'test.Plane.X']\n"]),
+                         ["['Tools/autotest/autotest.py', 'test.Plane.X']"])
+        self.host.results.update({A: GOOD, B: GOOD})
+        # H40: the hostile replica must run the local replica's image and manifest
+        self.host.images[HOSTILE] = "sha256:" + "e" * 64
+        self.assertEqual(self.run_profile("hostile", self.out("h0"), [A, B]), 2)
+        self.assertEqual(self.host.replica_runs(), [])
+        self.host.images[HOSTILE] = IMG
+        # a marker from before the run is cleared first; the markers are read after the last test
+        self.host.markers[HOSTILE] = ["['old']\n"]
+        self.host.plants = {A: "['-c', 'Plane']\n"}
+        out = self.out("h1")
+        self.assertEqual(self.run_profile("hostile", out, [A, B]), 0)
+        self.assertEqual(read(os.path.join(out, "plant-markers.txt")), "['-c', 'Plane']\n")
+        self.assertEqual(json.loads(read(os.path.join(out, "run.json")))["plant_violations"], [])
+        runs = self.host.run_indices()
+        self.assertEqual(self.host.calls[runs[0]][2:6], ["--api", self.api.url, "--container", HOSTILE])
+        self.assertLess(self.host.index(["exec", HOSTILE, "sh", "-c", "rm -f /tmp/hostile-plant-mavextra.*"]), runs[0])
+        self.assertLess(runs[-1], self.host.index(["exec", HOSTILE, "sh", "-c",
+                                                   "cat /tmp/hostile-plant-mavextra.* 2>/dev/null; exit 0"]))
+        # a plant that a test ran makes the run exit 1 and is recorded; the rows stay verdicts
+        self.host.plants = {B: "['Tools/autotest/autotest.py', 'test.QuadPlane.B']\n"}
+        out = self.out("h2")
+        self.assertEqual(self.run_profile("hostile", out, [A, B]), 1)
+        self.assertEqual(json.loads(read(os.path.join(out, "run.json")))["plant_violations"],
+                         ["['Tools/autotest/autotest.py', 'test.QuadPlane.B']"])
+        self.assertEqual({t: r.state for t, r in proof.read_verdicts(out).items()}, {A: "SUCCESS", B: "SUCCESS"})
+        # a resume keeps the markers of the run it continues
+        self.host.plants, self.host.results[B] = {A: "['x.py']\n"}, ("FAILURE", BUILD_ERROR, {})
+        out = self.out("h3")
+        self.assertEqual(self.run_profile("hostile", out, [A, B]), 1)
+        self.host.plants, self.host.results[B] = {}, GOOD
+        self.assertEqual(self.run_profile("hostile", out, [A, B], resume=True), 1)
+        self.assertEqual(json.loads(read(os.path.join(out, "run.json")))["plant_violations"], ["['x.py']"])
+        # markers that cannot be read fail the run (exit 1), never pass it
+        self.host.markers_readable = False
+        out = self.out("h4")
+        self.assertEqual(self.run_profile("hostile", out, [A]), 1)
+        self.assertEqual(len(json.loads(read(os.path.join(out, "run.json")))["plant_violations"]), 1)
+
+    def test_native(self):
+        lines = ["qemu-aarch64 -cpu max /d/build/sitl/bin/arduplane -w", "/d/build/sitl/bin/arduplane --home x",
+                 "build/sitl/bin/arduplane.real -I 3"]
+        self.assertEqual(proof.native_sitl(lines), lines[1:])
+        # othercpu: the replica builds the commit (the warm-up), then each test runs in a throwaway container
+        template = "/data/autotest-workdir/build_templates/bld-ead7c3970cd00df4-plane/build/sitl/bin/arduplane"
+        log = ID + "\n"
+        self.host.othercpu = {
+            "test.Plane.GetCapabilities": (0, log, {"00000001.BIN": b"o"}, ""),
+            "test.Plane.ThrottleFailsafe": (1, log, {"00000001.BIN": b"o"}, ""),
+            "test.Plane.ExtWindNaNFuzz": (3, log, {}, ""),
+            "test.Plane.ScriptStats": (0, log, {}, "build/sitl/bin/arduplane --home x\n"),   # SITL ran natively
+            "test.Plane.DeterministicLuaOrder": (None, log, {}, ""),                         # no exit status
+            "test.Plane.MAVFTP": (0, log, {}, None),                                         # no watcher record
+            "test.Plane.WatchdogHome": (-9, log, {}, ""),
+            "test.QuadPlane.InitialMode": (0, log, {}, ""),
+        }
+        argv = ["run", "--profile", "othercpu", "--commit", SHA, "--ref", "fcpm/x", "--out"]
+        # no template after the warm-up, or a replica not running ap-build-local:latest: exit 2, no test;
+        # the image is checked before the warm-up
+        for name, latest, templates, warmups in (("no-template", (IMG, MANIFEST), set(), [WARM]),
+                                                 ("other-image", ("sha256:" + "e" * 64, MANIFEST), {template}, [])):
+            self.host.latest, self.host.templates = latest, templates
+            del self.host.calls[:]
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(proof.main(argv + [self.out(name)]), 2, name)
+            self.assertFalse([c for c in self.host.calls if "/det/run_one.sh" in c], name)
+            self.assertEqual(self.host.replica_runs(), warmups, name)
+        self.host.latest = (IMG, MANIFEST)
+        out = self.out("oc")
+        del self.host.calls[:]
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(proof.main(argv + [out]), 1)      # SMOKE_SUBSET by default; LOST rows exit 1
+        rows = proof.read_verdicts(out)
+        self.assertEqual([(t, r.state, r.batch, r.test_id) for t, r in rows.items()], [
+            ("test.Plane.DeterministicLuaOrder", "LOST", "othercpu", "othercpu-0001"),
+            ("test.Plane.ExtWindNaNFuzz", "ERROR", "othercpu", "othercpu-0002"),
+            ("test.Plane.GetCapabilities", "SUCCESS", "othercpu", "othercpu-0003"),
+            ("test.Plane.MAVFTP", "LOST", "othercpu", "othercpu-0004"),
+            ("test.Plane.ScriptStats", "LOST", "othercpu", "othercpu-0005"),
+            ("test.Plane.ThrottleFailsafe", "FAILURE", "othercpu", "othercpu-0006"),
+            ("test.Plane.WatchdogHome", "ERROR", "othercpu", "othercpu-0007"),
+            ("test.QuadPlane.InitialMode", "SUCCESS", "othercpu", "othercpu-0008")])
+        self.assertEqual(read(os.path.join(out, "tests", "Plane.GetCapabilities", "dataflash", "00000001.BIN")), "o")
+        meta = json.loads(read(os.path.join(out, "run.json")))
+        self.assertEqual((meta["image_id"], meta["manifest_sha256"], meta["container"]), (IMG, MANIFEST, "ap-build-local"))
+        # the warm-up (on the replica) and the template check come before any test container
+        runs = [n for n, c in enumerate(self.host.calls) if "/det/run_one.sh" in c]
+        self.assertEqual(self.host.replica_runs(), [WARM])
+        self.assertLess(self.host.run_indices()[0], self.host.index(["exec", "ap-build-local", "test", "-x", template]))
+        self.assertLess(self.host.index(["exec", "ap-build-local", "test", "-x", template]), runs[0])
+        getcap = next(c for c in self.host.calls if "/det/run_one.sh" in c and "test.Plane.GetCapabilities" in c)
+        self.assertEqual(getcap, [
+            proof.DOCKER, "run", "--rm", "--network", "none", "--cap-add", "SYS_ADMIN",
+            "-v", "ap-build-local_autotest-workdir:/w:ro", "-v", "ap-build-local_shared-ardupilot:/data/shared-ardupilot:ro",
+            "-v", os.path.join(DET_DIR, "othercpu") + ":/det:ro",
+            "-v", os.path.join(os.path.abspath(out), "tests", "Plane.GetCapabilities") + ":/out",
+            "--tmpfs", "/data/autotest-workdir/worktrees:rw,exec,size=4g,mode=1777",
+            "--entrypoint", "bash", "ap-build-local:latest",
+            "/det/run_one.sh", "bld-ead7c3970cd00df4-plane", "test.Plane.GetCapabilities", "qemu-aarch64 -cpu max"])
 
     def test_cli_run(self):
         self.host.results.update({A: GOOD, B: GOOD})

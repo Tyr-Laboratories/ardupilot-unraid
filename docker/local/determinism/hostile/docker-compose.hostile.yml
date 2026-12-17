@@ -1,0 +1,60 @@
+# Hostile-host replica (design 8.8, proof profile 4): a second container of the
+# local replica's image, with every host difference found so far present at
+# once. proof.py's hostile profile runs on it and must reproduce the quiet
+# profile's verdicts and BINs byte for byte.
+#
+#   EXTPOS_REPO=/path/to/ardupilot-starnav-extpos \
+#     docker compose -f docker/local/determinism/hostile/docker-compose.hostile.yml up -d
+#   ... python3 docker/local/determinism/proof.py run --profile hostile ...
+#   EXTPOS_REPO=... docker compose -f docker/local/determinism/hostile/docker-compose.hostile.yml stop
+#
+# API: http://127.0.0.1:8001/autotest/api/. It never builds: it runs
+# ap-build-local:latest, so rebuild that image first, then recreate this
+# container (proof.py refuses a hostile run on another image or manifest, H40).
+# Its own volumes keep its repo, build cache and results apart from
+# ap-build-local's.
+name: ap-build-hostile
+
+services:
+  ardupilot:
+    image: ap-build-local:latest
+    container_name: ap-build-hostile
+    hostname: ap-build-hostile
+    restart: "no"
+    cap_add:
+      - SYS_ADMIN            # overlay mounts for per-test worktrees
+    ports:
+      - "127.0.0.1:8001:8000"
+    ulimits:
+      stack:                 # unlimited stack size (SITL pins its own, H7)
+        soft: -1
+        hard: -1
+    environment:
+      MAX_SITL_INSTANCES: "19"            # 16 usable slots, as ap-build-local
+      MALLOC_ARENA_MAX: "1"
+      OPENBLAS_CORETYPE: NEOVERSEN1
+      LUA_PATH: /nonexistent/?.lua
+      SITL_WATCHDOG_RESET: "1"
+      SITL_PANIC_EXIT: "1"
+      MAVLINK_DIALECT: common
+    tmpfs:
+      # tmpfs lists directories in another order than the volumes do, and the
+      # disks are small
+      - /data/autotest-workdir/worktrees:rw,exec,size=6g,mode=1777
+      - /tmp:rw,exec,size=4g,mode=1777
+    volumes:
+      - autotest-workdir:/data/autotest-workdir:rw
+      - autotest-results:/data/autotest-results:rw
+      - shared-ardupilot:/data/shared-ardupilot:rw
+      - buildlogs:/data/buildlogs:rw
+      # The service's HOME is /home/ardupilot (supervisord.conf), so pymavlink
+      # finds these plants unless the harness gives itself another HOME.
+      - ./pymavlink-home:/home/ardupilot/.pymavlink:ro
+      # The Tyr fork checkout, read-only, as for ap-build-local.
+      - ${EXTPOS_REPO:?set EXTPOS_REPO}:/host/extpos:ro
+
+volumes:
+  autotest-workdir:
+  autotest-results:
+  shared-ardupilot:
+  buildlogs:

@@ -29,16 +29,27 @@ Profiles: quiet runs 4 tests at a time; saturated 16, plus one busy loop per
 CPU inside the container (E2); throttled 16, with the container held to 2
 CPUs by docker update --cpus 2, removed afterwards by recreating the container
 (--cpus 0 keeps the quota). MAX_SITL_INSTANCES=19 leaves 16 usable slots.
+hostile runs 16 at a time on the hostile replica (hostile/, port 8001), which
+must run the local replica's image and manifest (H40); its pymavlink plants
+leave markers, and any not from the service's own suite listing is a
+violation (exit 1). othercpu runs SMOKE_SUBSET by default, 4 at a time, each
+test in a throwaway ap-build-local:latest container with SITL under
+qemu-aarch64 -cpu max (othercpu/run_one.sh), on the template the warm-up
+built; a SITL seen running natively makes its row LOST.
 
 Run directory (compare.py's layout, H39):
   DIR/run.json      label, profile, commit, ref, api, container, image_id,
                     manifest_sha256 (H40), aslr, warmup {batch, state},
-                    concurrency, stress, cpus, started_utc, finished_utc, tests
+                    concurrency, stress, cpus, started_utc, finished_utc,
+                    tests; hostile adds plant_violations
   DIR/verdicts.tsv  test, state, batch, test_id, wall_s
   DIR/tests/<Family>.<Test>/  the row's fetched test (test.log, dataflash/)
   DIR/raw/<batch>/  each batch as fetched; its test moves to DIR/tests/,
                     except the warm-up's, and a LOST attempt's returns here
                     when its test runs again
+  DIR/plant-markers.txt  hostile: the plant markers read after the run
+othercpu rows have batch othercpu and test_id othercpu-<nnnn>, and their test
+directories also hold rc and native-sitl.txt.
 A row's batch is <label>-<UTC>-<nnnn>, nnnn its test's place in the sorted
 list; the label is <profile>-<commit[:10]>. Its state is the service's, or
 LOST when the test has no verdict: no test.log, a build error (a wall-clock
@@ -47,6 +58,7 @@ infrastructure exit, or a test that was cancelled or never finished.
 '''
 
 import argparse
+import ast
 import concurrent.futures
 import hashlib
 import http.client
@@ -73,6 +85,8 @@ COMPOSE = os.path.join(DET, "..", "docker-compose.yml")
 CAFFEINATE = ("caffeinate", "-dims", "-w")
 DEFAULT_EXTPOS = "/Users/jforbes/Documents/Development.nosync/ardupilot-starnav-extpos"
 LOCAL = "ap-build-local"
+IMAGE = "ap-build-local:latest"
+HOSTILE = "hostile"
 MANIFEST = "/etc/ardupilot/image-manifest.txt"
 VEHICLE = "Plane"
 WARMUP_TEST = "test.Plane.GetCapabilities"
@@ -80,6 +94,8 @@ STRESS_TAG = "detfix-stress"
 STRESS = ('i=0; while [ $i -lt $(nproc) ]; do sh -c "while :; do :; done" ' + STRESS_TAG
           + ' & i=$((i+1)); done; wait')
 NO_QUOTA = "max 100000"
+PLANT_CLEAR = "rm -f /tmp/hostile-plant-mavextra.*"
+PLANT_READ = "cat /tmp/hostile-plant-mavextra.* 2>/dev/null; exit 0"
 
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
 FULL_TEST = re.compile(r"test\.(Plane|QuadPlane)\.\w+")
@@ -88,6 +104,7 @@ IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 BUILD_ERROR = re.compile(r"^Build error: ", re.M)
 INFRA_EXIT = re.compile(r"Infrastructure error \(exit code (-?[0-9]+)\)")
+NATIVE_SITL = re.compile(r"^([^ ]*/)?arduplane(\.real)?( |$)")
 
 # The API is on this machine: never send it through a configured proxy.
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -108,7 +125,14 @@ PROFILES = {
     "quiet": Profile("quiet", 4, False, None, API, LOCAL),
     "saturated": Profile("saturated", 16, True, None, API, LOCAL),
     "throttled": Profile("throttled", 16, False, 2, API, LOCAL),
+    HOSTILE: Profile(HOSTILE, 16, False, None, "http://127.0.0.1:8001/autotest/api/", "ap-build-hostile"),
+    "othercpu": Profile("othercpu", 4, False, None, API, LOCAL, wrapper="qemu-aarch64 -cpu max"),
 }
+
+SMOKE_SUBSET = ["test.Plane." + n for n in ("GetCapabilities", "ThrottleFailsafe", "ExtWindNaNFuzz", "ScriptStats",
+                                            "DeterministicLuaOrder", "MAVFTP", "WatchdogHome")]
+SMOKE_SUBSET += ["test.QuadPlane.InitialMode"]
+DEFAULT_TESTS = {"othercpu": SMOKE_SUBSET}
 
 
 @dataclass
@@ -174,6 +198,32 @@ def compose_env(environ: Mapping[str, str]) -> dict[str, str]:
     if not env.get("EXTPOS_REPO"):
         env["EXTPOS_REPO"] = DEFAULT_EXTPOS
     return env
+
+
+def plant_violations(markers: list[str]) -> list[str]:
+    '''The hostile replica's plant markers (each the repr of a program's
+    sys.argv) other than the service's own suite listing, which runs
+    `python3 -c <snippet> <vehicle>` with the service's HOME (_get_subtests,
+    docker/autotest/app.py) and so may load the plant. A marker that is not
+    a list is a violation too; blank lines are skipped.'''
+    violations = []
+    for marker in markers:
+        text = marker.strip()
+        if not text:
+            continue
+        try:
+            argv = ast.literal_eval(text)
+        except Exception:
+            argv = None
+        if not (isinstance(argv, list) and len(argv) == 2 and argv[0] == "-c"):
+            violations.append(text)
+    return violations
+
+
+def native_sitl(ps_lines: list[str]) -> list[str]:
+    '''The ps -eo args= lines of a SITL running natively: arduplane (or the
+    service's arduplane.real) as the program, not as a wrapper's argument.'''
+    return [line for line in ps_lines if NATIVE_SITL.match(line)]
 
 
 def run_window(tests: list[str], concurrency: int, run_one: Callable[[str], Row]) -> list[Row]:
@@ -278,14 +328,42 @@ def _status(api):
         return json.load(reply)
 
 
-def container_identity(container: str) -> tuple[str, str]:
-    '''(image ID, sha256 of its image manifest) of a running container (H40).'''
-    image_id = _docker("inspect", "-f", "{{.Image}}", container)
-    sums = _docker("exec", container, "sha256sum", MANIFEST).split()
+def _identity(name, image_id, sha256sum_output):
+    sums = sha256sum_output.split()
     manifest = sums[0] if sums else ""
     if not IMAGE_ID.fullmatch(image_id) or not SHA256.fullmatch(manifest):
-        raise Refused(f"{container}: no image identity (image {image_id!r}, manifest {manifest!r})")
+        raise Refused(f"{name}: no image identity (image {image_id!r}, manifest {manifest!r})")
     return image_id, manifest
+
+
+def container_identity(container: str) -> tuple[str, str]:
+    '''(image ID, sha256 of its image manifest) of a running container (H40).'''
+    return _identity(container, _docker("inspect", "-f", "{{.Image}}", container),
+                     _docker("exec", container, "sha256sum", MANIFEST))
+
+
+def image_identity() -> tuple[str, str]:
+    '''(ID, sha256 of its image manifest) of ap-build-local:latest, the image
+    othercpu's throwaway containers run (H40).'''
+    return _identity(IMAGE, _docker("image", "inspect", "-f", "{{.Id}}", IMAGE),
+                     _docker("run", "--rm", "--entrypoint", "sha256sum", IMAGE, MANIFEST))
+
+
+def _run_identity(p):
+    '''The image identity of the run's tests (H40). The hostile replica must
+    run the local replica's image and manifest. othercpu's tests run in
+    ap-build-local:latest, which must be what the replica (whose warm-up
+    builds their template) runs.'''
+    identity = container_identity(p.container)
+    if p.name == HOSTILE:
+        local = container_identity(LOCAL)
+        if local != identity:
+            raise Refused(f"{p.container} runs {identity}, {LOCAL} {local}: they must match (H40)")
+    if p.wrapper is not None:
+        image = image_identity()
+        if image != identity:
+            raise Refused(f"{p.container} runs {identity}, but {IMAGE} is {image} (H40)")
+    return identity
 
 
 def _check_replica(p):
@@ -372,6 +450,63 @@ def _shelve(out, row):
         dst, n = f"{base}.{n}", n + 1
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     os.rename(src, dst)
+
+
+def _template(commit):
+    return f"/data/autotest-workdir/build_templates/bld-{build_key(commit)}-plane/build/sitl/bin/arduplane"
+
+
+def _read_lines(path):
+    '''The non-blank lines of a file; None if it does not exist.'''
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return [line for line in f.read().splitlines() if line.strip()]
+    except FileNotFoundError:
+        return None
+
+
+def _read_rc(path):
+    '''The exit status run_one.sh wrote; None if it wrote none.'''
+    lines = _read_lines(path)
+    if not lines or len(lines) != 1 or not re.fullmatch(r"-?[0-9]+", lines[0].strip()):
+        return None
+    return int(lines[0])
+
+
+def _othercpu_row(p, commit, out, test, number):
+    '''Run test in a throwaway ap-build-local:latest container, SITL under
+    p.wrapper (othercpu/run_one.sh), on the template the warm-up built. The
+    row is LOST without an exit status or the native-SITL watcher's record,
+    or if the watcher saw SITL running natively.'''
+    test_dir = os.path.abspath(os.path.join(out, "tests", family_name(test)))
+    os.makedirs(test_dir)
+    start = time.monotonic()
+    _run([DOCKER, "run", "--rm", "--network", "none", "--cap-add", "SYS_ADMIN",
+          "-v", f"{LOCAL}_autotest-workdir:/w:ro", "-v", f"{LOCAL}_shared-ardupilot:/data/shared-ardupilot:ro",
+          "-v", os.path.join(DET, "othercpu") + ":/det:ro", "-v", test_dir + ":/out",
+          "--tmpfs", "/data/autotest-workdir/worktrees:rw,exec,size=4g,mode=1777",
+          "--entrypoint", "bash", IMAGE, "/det/run_one.sh", f"bld-{build_key(commit)}-plane", test, p.wrapper])
+    wall_s = round(time.monotonic() - start, 1)
+    rc = _read_rc(os.path.join(test_dir, "rc"))
+    seen = _read_lines(os.path.join(test_dir, "native-sitl.txt"))
+    if seen:
+        print(f"proof.py: {test}: SITL ran natively, not under {p.wrapper}: {native_sitl(seen) or seen}", file=sys.stderr)
+    state = "LOST" if rc is None or seen is None or seen else state_for_returncode(rc)
+    return Row(test, state, "othercpu", f"othercpu-{number:04d}", wall_s)
+
+
+def _plant_check(p, out):
+    '''Read the hostile replica's plant markers into out/plant-markers.txt;
+    returns the violations. Markers that cannot be read count as one.'''
+    proc = _run([DOCKER, "exec", p.container, "sh", "-c", PLANT_READ])
+    if proc.returncode != 0:
+        violations = [f"plant markers not read: docker exec {p.container}: exit {proc.returncode}"]
+    else:
+        _write_atomic(os.path.join(out, "plant-markers.txt"), proc.stdout)
+        violations = plant_violations(proc.stdout.splitlines())
+    for violation in violations:
+        print(f"proof.py: pymavlink plant executed: {violation}", file=sys.stderr)
+    return violations
 
 
 def _replica_row(p, commit, ref, out, test, batch):
@@ -499,13 +634,17 @@ def run_profile(profile: str, commit: str, ref: str, out: str, tests: list[str],
                 return _rows_exit(done)
             awake = _keep_awake()
             _check_replica(p)
-            identity = container_identity(p.container)
+            identity = _run_identity(p)
             if resume and (meta["image_id"], meta["manifest_sha256"]) != identity:
                 raise Refused(f"cannot resume {out}: the run's image is {meta['image_id']} with manifest "
                               f"{meta['manifest_sha256']}, the replica's {identity[0]} with {identity[1]} (H40)")
+            if p.name == HOSTILE and not resume:
+                _docker("exec", p.container, "sh", "-c", PLANT_CLEAR)
             stamp = _stamp()
             os.makedirs(os.path.join(out, "tests"), exist_ok=True)
             meta["warmup"] = _warmup(p, commit, ref, out, f"{label}-warmup-{stamp}")
+            if p.wrapper is not None and _run([DOCKER, "exec", p.container, "test", "-x", _template(commit)]).returncode:
+                raise Refused(f"{p.container} holds no {_template(commit)}: the warm-up did not build {commit} (H12)")
             meta.update(image_id=identity[0], manifest_sha256=identity[1], aslr=2, finished_utc=None)
             write_verdicts(out, list(done.values()))
             _write_atomic(os.path.join(out, "run.json"), json.dumps(meta, indent=1) + "\n")
@@ -520,7 +659,10 @@ def run_profile(profile: str, commit: str, ref: str, out: str, tests: list[str],
         def run_one(test):
             if test in done:
                 _shelve(out, done[test])
-            row = _replica_row(p, commit, ref, out, test, f"{label}-{stamp}-{number[test]:04d}")
+            if p.wrapper is None:
+                row = _replica_row(p, commit, ref, out, test, f"{label}-{stamp}-{number[test]:04d}")
+            else:
+                row = _othercpu_row(p, commit, out, test, number[test])
             with lock:
                 done[test] = row
                 write_verdicts(out, list(done.values()))
@@ -535,9 +677,11 @@ def run_profile(profile: str, commit: str, ref: str, out: str, tests: list[str],
             print(f"proof.py: {problem}", file=sys.stderr)
         if awake is not None:
             awake.terminate()
+    if p.name == HOSTILE:
+        meta["plant_violations"] = _plant_check(p, out)
     meta["finished_utc"] = _utc()
     _write_atomic(os.path.join(out, "run.json"), json.dumps(meta, indent=1) + "\n")
-    return max(_rows_exit(done), 1 if problems else 0)
+    return max(_rows_exit(done), 1 if problems or meta.get("plant_violations") else 0)
 
 
 def _parser():
@@ -549,7 +693,7 @@ def _parser():
     s.add_argument("--commit", required=True, help="full 40-hex SHA")
     s.add_argument("--ref", required=True, help="branch or full SHA the replica fetches")
     s.add_argument("--out", required=True, help="the run directory")
-    s.add_argument("--tests-from", help="one full test name per line")
+    s.add_argument("--tests-from", help="one full test name per line (othercpu: SMOKE_SUBSET by default)")
     s.add_argument("--resume", action="store_true", help="continue the run in --out")
 
     sub.add_parser("restore", help="remove the stress and a CPU quota left on ap-build-local")
@@ -576,14 +720,17 @@ def main(argv=None):
             return 1
         print(f"delivered: {args.dest}")
         return 0
-    if not args.tests_from:
+    if args.tests_from:
+        try:
+            with open(args.tests_from, encoding="utf-8") as f:
+                tests = [line.strip() for line in f if line.strip()]
+        except OSError as e:
+            print(f"proof.py: {e}", file=sys.stderr)
+            return 2
+    elif args.profile in DEFAULT_TESTS:
+        tests = list(DEFAULT_TESTS[args.profile])
+    else:
         print(f"proof.py: --tests-from is required for the {args.profile} profile", file=sys.stderr)
-        return 2
-    try:
-        with open(args.tests_from, encoding="utf-8") as f:
-            tests = [line.strip() for line in f if line.strip()]
-    except OSError as e:
-        print(f"proof.py: {e}", file=sys.stderr)
         return 2
     try:
         return run_profile(args.profile, args.commit, args.ref, args.out, tests, resume=args.resume)
