@@ -1,0 +1,597 @@
+#!/usr/bin/env python3
+# AP_FLAKE8_CLEAN
+'''
+Run Plane and QuadPlane test sets on a replica under a host-load profile, and
+deliver each run for review (design section 8.8, the proof runs).
+
+proof.py run --profile P --commit SHA --ref REF --out DIR [--tests-from FILE] [--resume]
+    Checks that the profile's replica is ready (J11), idle, without a CPU
+    quota or stress, and with kernel.randomize_va_space 2 (H41); keeps the
+    Mac awake (caffeinate); builds the commit with an unloaded
+    test.Plane.GetCapabilities, the warm-up (H12), which is never a row;
+    applies the profile's load; then runs each test as its own batch, at most
+    the profile's concurrency at a time, fetches it and records its row.
+    FILE holds one full test name per line. --resume continues DIR on the same
+    image: it runs only the tests with no row or a LOST row, never a verdict.
+    Exit 0: every row SUCCESS, FAILURE or ERROR; 1: a LOST row, or the load
+    was not as the profile says or not removed afterwards; 2: a precondition
+    failed, and no row was added; 3: the run stopped early on an unexpected
+    error (fix it, then --resume).
+proof.py restore
+    Stops the saturated profile's stress and removes a CPU quota left on
+    ap-build-local, recreating its container; exit 0 once neither is left.
+proof.py desktop RUN_DIR DEST --lane TEXT
+    Delivers a run (RT-37, H4): DEST/GREEN|RED/<Family>.<Test>.{BIN,txt}, its
+    warm-up in DEST/WARMUP/ (J9), and the lane appended to
+    dirname(DEST)/README.md.
+
+Profiles: quiet runs 4 tests at a time; saturated 16, plus one busy loop per
+CPU inside the container (E2); throttled 16, with the container held to 2
+CPUs by docker update --cpus 2, removed afterwards by recreating the container
+(--cpus 0 keeps the quota). MAX_SITL_INSTANCES=19 leaves 16 usable slots.
+
+Run directory (compare.py's layout, H39):
+  DIR/run.json      label, profile, commit, ref, api, container, image_id,
+                    manifest_sha256 (H40), aslr, warmup {batch, state},
+                    concurrency, stress, cpus, started_utc, finished_utc, tests
+  DIR/verdicts.tsv  test, state, batch, test_id, wall_s
+  DIR/tests/<Family>.<Test>/  the row's fetched test (test.log, dataflash/)
+  DIR/raw/<batch>/  each batch as fetched; its test moves to DIR/tests/,
+                    except the warm-up's, and a LOST attempt's returns here
+                    when its test runs again
+A row's batch is <label>-<UTC>-<nnnn>, nnnn its test's place in the sorted
+list; the label is <profile>-<commit[:10]>. Its state is the service's, or
+LOST when the test has no verdict: no test.log, a build error (a wall-clock
+build timeout is never a verdict, H12), an ERROR that is not autotest's
+infrastructure exit, or a test that was cancelled or never finished.
+'''
+
+import argparse
+import concurrent.futures
+import hashlib
+import http.client
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import traceback
+import urllib.request
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+
+import replica
+from compare import VERDICTS_HEADER
+
+DET = os.path.dirname(os.path.abspath(__file__))
+API = "http://127.0.0.1:8000/autotest/api/"
+DOCKER = "docker"
+REPLICA = os.path.join(DET, "replica.py")
+COMPOSE = os.path.join(DET, "..", "docker-compose.yml")
+CAFFEINATE = ("caffeinate", "-dims", "-w")
+DEFAULT_EXTPOS = "/Users/jforbes/Documents/Development.nosync/ardupilot-starnav-extpos"
+LOCAL = "ap-build-local"
+MANIFEST = "/etc/ardupilot/image-manifest.txt"
+VEHICLE = "Plane"
+WARMUP_TEST = "test.Plane.GetCapabilities"
+STRESS_TAG = "detfix-stress"
+STRESS = ('i=0; while [ $i -lt $(nproc) ]; do sh -c "while :; do :; done" ' + STRESS_TAG
+          + ' & i=$((i+1)); done; wait')
+NO_QUOTA = "max 100000"
+
+FULL_SHA = re.compile(r"[0-9a-f]{40}")
+FULL_TEST = re.compile(r"test\.(Plane|QuadPlane)\.\w+")
+LABEL = re.compile(r"[\w.-]+")
+IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+BUILD_ERROR = re.compile(r"^Build error: ", re.M)
+INFRA_EXIT = re.compile(r"Infrastructure error \(exit code (-?[0-9]+)\)")
+
+# The API is on this machine: never send it through a configured proxy.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+@dataclass
+class Profile:
+    name: str
+    concurrency: int
+    stress: bool
+    cpus: int | None
+    api: str
+    container: str
+    wrapper: str | None = None
+
+
+PROFILES = {
+    "quiet": Profile("quiet", 4, False, None, API, LOCAL),
+    "saturated": Profile("saturated", 16, True, None, API, LOCAL),
+    "throttled": Profile("throttled", 16, False, 2, API, LOCAL),
+}
+
+
+@dataclass
+class Row:
+    test: str
+    state: str
+    batch: str
+    test_id: str
+    wall_s: float
+
+
+class Refused(Exception):
+    '''A precondition failed: the run adds no row (exit 2).'''
+
+
+def family_name(test: str) -> str:
+    '''test.QuadPlane.X -> QuadPlane.X'''
+    return test[len("test."):] if test.startswith("test.") else test
+
+
+def state_for_returncode(rc: int) -> str:
+    '''The service's state for autotest.py's exit code (T24): 0 SUCCESS, 3
+    (its infrastructure exit) or a signal ERROR, anything else FAILURE.'''
+    if rc == 0:
+        return "SUCCESS"
+    if rc == 3 or rc < 0:
+        return "ERROR"
+    return "FAILURE"
+
+
+def final_state(state: str, log_text: str) -> str:
+    '''A row's state from the service's STATE and the test's test.log: LOST
+    for a FAILURE that is a build error (H12), an ERROR whose log does not end
+    with autotest's infrastructure exit (the service's own exception), and any
+    state that is not a verdict.'''
+    if state == "SUCCESS":
+        return "SUCCESS"
+    if state == "FAILURE":
+        return "LOST" if BUILD_ERROR.search(log_text) else "FAILURE"
+    if state == "ERROR":
+        lines = log_text.strip().splitlines()
+        m = INFRA_EXIT.fullmatch(lines[-1].strip()) if lines else None
+        return "ERROR" if m and state_for_returncode(int(m.group(1))) == "ERROR" else "LOST"
+    return "LOST"
+
+
+def build_key(commit: str) -> str:
+    '''The replica's build key for Plane at commit with no waf arguments
+    (build_cache_key in docker/autotest/app.py); its template is
+    build_templates/bld-<key>-plane.'''
+    return hashlib.sha256(f"{commit}:{VEHICLE}:[]:[]".encode()).hexdigest()[:16]
+
+
+def aslr_ok(text: str) -> bool:
+    '''kernel.randomize_va_space is 2, full address randomisation (H41).'''
+    return text.strip() == "2"
+
+
+def compose_env(environ: Mapping[str, str]) -> dict[str, str]:
+    '''The environment for docker compose: environ, with EXTPOS_REPO set to
+    the extpos checkout when it is unset or empty (H43).'''
+    env = dict(environ)
+    if not env.get("EXTPOS_REPO"):
+        env["EXTPOS_REPO"] = DEFAULT_EXTPOS
+    return env
+
+
+def run_window(tests: list[str], concurrency: int, run_one: Callable[[str], Row]) -> list[Row]:
+    '''run_one(test) for each test in order, at most concurrency at a time;
+    returns the rows sorted by test. If run_one raises, the tests not yet
+    started never run and the exception propagates.'''
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+        futures = [pool.submit(run_one, test) for test in tests]
+        try:
+            rows = [future.result() for future in futures]
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            raise
+    return sorted(rows, key=lambda row: row.test)
+
+
+def _write_atomic(path, text):
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(path + ".tmp", path)
+
+
+def _read_json(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def write_verdicts(run_dir: str, rows: list[Row]) -> None:
+    '''run_dir/verdicts.tsv: the header, then the rows sorted by test.'''
+    lines = [VERDICTS_HEADER] + ["\t".join((r.test, r.state, r.batch, r.test_id, repr(float(r.wall_s))))
+                                 for r in sorted(rows, key=lambda row: row.test)]
+    _write_atomic(os.path.join(run_dir, "verdicts.tsv"), "\n".join(lines) + "\n")
+
+
+def read_verdicts(run_dir: str) -> dict[str, Row]:
+    '''{test: Row} from run_dir/verdicts.tsv. ValueError on another header, a
+    short row or a repeated test.'''
+    path = os.path.join(run_dir, "verdicts.tsv")
+    with open(path, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    if not lines or lines[0] != VERDICTS_HEADER:
+        raise ValueError(f"{path}: the first line is not {VERDICTS_HEADER!r}")
+    rows = {}
+    for line in lines[1:]:
+        cols = line.split("\t")
+        if len(cols) != 5 or cols[0] in rows:
+            raise ValueError(f"{path}: bad or repeated row {line!r}")
+        rows[cols[0]] = Row(cols[0], cols[1], cols[2], cols[3], float(cols[4]))
+    return rows
+
+
+def tests_to_run(tests: list[str], done: dict[str, Row]) -> list[str]:
+    '''The tests, in order, with no row or a LOST row: a verdict is never rerun.'''
+    return [test for test in tests if test not in done or done[test].state == "LOST"]
+
+
+def desktop(run_dir: str, dest: str, lane: str) -> tuple[int, int]:
+    '''Deliver a run (H4): its rows to dest/GREEN|RED, its warm-up to
+    dest/WARMUP (J9), and the lane to dirname(dest)/README.md as replica.py's
+    desktop does, plus the warm-up's line. Returns (green, red) of the rows.'''
+    states = {family_name(test): row.state for test, row in read_verdicts(run_dir).items()}
+    green, red = replica.desktop_export(os.path.join(run_dir, "tests"), states, dest)
+    warmup = _read_json(os.path.join(run_dir, "run.json")).get("warmup")
+    if warmup:
+        replica.desktop_export(os.path.join(run_dir, "raw", warmup["batch"]),
+                               {family_name(WARMUP_TEST): warmup["state"]}, os.path.join(dest, "WARMUP"))
+    dest = os.path.abspath(dest)
+    readme = os.path.join(os.path.dirname(dest), "README.md")
+    text = f"## {os.path.basename(dest)}\n\n{lane}\n\nGREEN {green}, RED {red}\n"
+    if warmup:
+        text += f"\nwarm-up {warmup['state']} (build only, not a result row)\n"
+    separator = "\n" if os.path.isfile(readme) and os.path.getsize(readme) else ""
+    with open(readme, "a", encoding="utf-8") as f:
+        f.write(separator + text)
+    return green, red
+
+
+def _stamp():
+    return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+
+
+def _utc():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _run(argv, **kwargs) -> subprocess.CompletedProcess:
+    '''Every command proof.py runs: stdout captured as text, stderr passed through.'''
+    return subprocess.run(argv, stdout=subprocess.PIPE, text=True, **kwargs)
+
+
+def _docker(*args):
+    '''docker args; its stdout, stripped. Refused if it fails.'''
+    proc = _run([DOCKER, *args])
+    if proc.returncode != 0:
+        raise Refused(f"docker {' '.join(args)}: exit {proc.returncode}")
+    return proc.stdout.strip()
+
+
+def _status(api):
+    with _OPENER.open(api + "status", timeout=replica.STATUS_TIMEOUT_S) as reply:
+        return json.load(reply)
+
+
+def container_identity(container: str) -> tuple[str, str]:
+    '''(image ID, sha256 of its image manifest) of a running container (H40).'''
+    image_id = _docker("inspect", "-f", "{{.Image}}", container)
+    sums = _docker("exec", container, "sha256sum", MANIFEST).split()
+    manifest = sums[0] if sums else ""
+    if not IMAGE_ID.fullmatch(image_id) or not SHA256.fullmatch(manifest):
+        raise Refused(f"{container}: no image identity (image {image_id!r}, manifest {manifest!r})")
+    return image_id, manifest
+
+
+def _check_replica(p):
+    '''The profile's replica is ready (J11) and idle, has no CPU quota and no
+    stress running, and randomizes address spaces (H41).'''
+    try:
+        replica.wait_ready(p.api)
+        running = _status(p.api).get("running_count")
+    except (RuntimeError, OSError, ValueError, http.client.HTTPException) as e:
+        raise Refused(f"{p.api}: {e}") from None
+    if running != 0:
+        raise Refused(f"{p.api}: running_count {running}: the replica is not idle")
+    nano = _docker("inspect", "-f", "{{.HostConfig.NanoCpus}}", p.container)
+    if nano != "0":
+        raise Refused(f"{p.container}: a CPU quota is set (NanoCpus {nano}); run proof.py restore")
+    rc = _run([DOCKER, "exec", p.container, "pgrep", "-f", STRESS_TAG]).returncode
+    if rc != 1:
+        raise Refused(f"{p.container}: " + ("the stress is running; run proof.py restore" if rc == 0
+                                            else f"pgrep -f {STRESS_TAG}: exit {rc}"))
+    aslr = _docker("exec", p.container, "cat", "/proc/sys/kernel/randomize_va_space")
+    if not aslr_ok(aslr):
+        raise Refused(f"{p.container}: kernel.randomize_va_space is {aslr!r}, not 2 (H41)")
+
+
+def _keep_awake():
+    '''caffeinate -dims until this process exits.'''
+    try:
+        return subprocess.Popen([*CAFFEINATE, str(os.getpid())])
+    except OSError as e:
+        raise Refused(f"cannot keep the Mac awake: {e}") from None
+
+
+def _run_batch(p, commit, ref, test, batch, out):
+    '''Run test alone as batch on p's replica, then fetch the batch to
+    out/raw/<batch>. Returns (the service's STATE, test_id, wall seconds),
+    STATE "" when the fetch holds no row for test alone.'''
+    replica_cmd = [sys.executable, REPLICA, "--api", p.api, "--container", p.container]
+    start = time.monotonic()
+    _run(replica_cmd + ["run", "--vehicle", VEHICLE, "--tests", test, "--ref", ref, "--commit", commit,
+                        "--batch-id", batch, "--wait"])
+    wall_s = round(time.monotonic() - start, 1)
+    raw = os.path.join(out, "raw", batch)
+    _run(replica_cmd + ["fetch", batch, "--dest", raw])
+    fetched = {}
+    if os.path.isfile(os.path.join(raw, "verdicts.tsv")):
+        with open(os.path.join(raw, "verdicts.tsv"), encoding="utf-8") as f:
+            fetched = dict((cols[0], cols[1:]) for cols in (line.split("\t") for line in f.read().splitlines()))
+    if list(fetched) != [test] or len(fetched[test]) != 2:
+        return "", "", wall_s
+    return fetched[test][0], fetched[test][1], wall_s
+
+
+def _verdict(state, test_dir):
+    '''final_state of a fetched test; LOST without its test.log.'''
+    try:
+        with open(os.path.join(test_dir, "test.log"), encoding="latin-1") as f:
+            return final_state(state, f.read())
+    except FileNotFoundError:
+        return "LOST"
+
+
+def _warmup(p, commit, ref, out, batch):
+    '''H12: test.Plane.GetCapabilities at commit with no load builds the
+    commit's template, so no test builds under load. It stays in
+    out/raw/<batch>/ and is never a row.'''
+    state, _, _ = _run_batch(p, commit, ref, WARMUP_TEST, batch, out)
+    final = _verdict(state, os.path.join(out, "raw", batch, family_name(WARMUP_TEST)))
+    print(f"proof.py: warm-up {batch}: {final}", file=sys.stderr)
+    if final == "LOST":
+        raise Refused(f"the warm-up {batch} has no verdict; if its build failed, the service keeps the failure "
+                      f"until `docker restart {p.container}`")
+    return {"batch": batch, "state": final}
+
+
+def _shelve(out, row):
+    '''Before a LOST row's test runs again, move its files from tests/ back
+    to raw/<its batch>/, so tests/ only holds current rows. Never overwrites.'''
+    src = os.path.join(out, "tests", family_name(row.test))
+    if not os.path.isdir(src):
+        return
+    dst = base = os.path.join(out, "raw", row.batch, family_name(row.test))
+    n = 1
+    while os.path.exists(dst):
+        dst, n = f"{base}.{n}", n + 1
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    os.rename(src, dst)
+
+
+def _replica_row(p, commit, ref, out, test, batch):
+    state, test_id, wall_s = _run_batch(p, commit, ref, test, batch, out)
+    src = os.path.join(out, "raw", batch, family_name(test))
+    row = Row(test, _verdict(state, src), batch, test_id, wall_s)
+    if os.path.isdir(src):
+        os.rename(src, os.path.join(out, "tests", family_name(test)))
+    return row
+
+
+def _load(p):
+    '''The profile's load, applied after the warm-up (H12).'''
+    if p.stress:
+        _docker("exec", "-d", p.container, "sh", "-c", STRESS)
+    if p.cpus is not None:
+        _docker("update", "--cpus", str(p.cpus), p.container)
+
+
+def _quota_left(container):
+    '''What is left of a CPU quota: none once NanoCpus is 0 and cpu.max is "max 100000".'''
+    nano = _run([DOCKER, "inspect", "-f", "{{.HostConfig.NanoCpus}}", container])
+    cpu_max = _run([DOCKER, "exec", container, "cat", "/sys/fs/cgroup/cpu.max"])
+    left = []
+    if nano.returncode != 0 or nano.stdout.strip() != "0":
+        left.append(f"{container}: NanoCpus {nano.stdout.strip()!r} (exit {nano.returncode}), not 0")
+    if cpu_max.returncode != 0 or cpu_max.stdout.strip() != NO_QUOTA:
+        left.append(f"{container}: cpu.max {cpu_max.stdout.strip()!r} (exit {cpu_max.returncode}), not {NO_QUOTA}")
+    return left
+
+
+def _recreate(container):
+    '''Remove a CPU quota by recreating ap-build-local (docker update --cpus 0
+    keeps it); returns what is still wrong.'''
+    rc = _run([DOCKER, "compose", "-f", COMPOSE, "up", "-d", "--force-recreate", "--no-build"],
+              env=compose_env(os.environ)).returncode
+    return ([f"docker compose up --force-recreate: exit {rc}"] if rc else []) + _quota_left(container)
+
+
+def _unload(p):
+    '''Remove the profile's load; returns what was wrong with it.'''
+    problems = []
+    rc = _run([DOCKER, "exec", p.container, "pkill", "-f", STRESS_TAG]).returncode
+    if p.stress and rc != 0:
+        problems.append(f"{p.container}: the stress was not running at the end of the run (pkill exit {rc})")
+    elif not p.stress and rc == 0:
+        problems.append(f"{p.container}: a stress was running during a run without one")
+    elif rc not in (0, 1):
+        problems.append(f"{p.container}: pkill -f {STRESS_TAG}: exit {rc}")
+    if p.cpus is not None:
+        problems += _recreate(p.container)
+    return problems
+
+
+def restore() -> int:
+    '''proof.py restore: no stress and no CPU quota left on ap-build-local.'''
+    rc = _run([DOCKER, "exec", LOCAL, "pkill", "-f", STRESS_TAG]).returncode
+    problems = [] if rc in (0, 1) else [f"{LOCAL}: pkill -f {STRESS_TAG}: exit {rc}"]
+    if _quota_left(LOCAL):
+        problems += _recreate(LOCAL)
+    for problem in problems:
+        print(f"proof.py: {problem}", file=sys.stderr)
+    if not problems:
+        print(f"restored: {LOCAL} has no stress and no CPU quota")
+    return 1 if problems else 0
+
+
+def _check_args(commit, tests, label):
+    if not FULL_SHA.fullmatch(commit):
+        raise Refused(f"--commit needs a full 40-hex SHA: {commit}")
+    if not LABEL.fullmatch(label):
+        raise Refused(f"a label is letters, digits, '_', '.' and '-' only: {label}")
+    if not tests:
+        raise Refused("no tests to run")
+    bad = [test for test in tests if not FULL_TEST.fullmatch(test)]
+    if bad:
+        raise Refused(f"not a full Plane or QuadPlane test name: {', '.join(bad)}")
+    if len(set(tests)) != len(tests):
+        raise Refused("a test is named twice")
+
+
+def _open_run(out, meta, resume):
+    '''(run.json's data, rows so far). A new run needs an out without
+    run.json; --resume needs one of the same label, profile, commit, ref and
+    tests.'''
+    path = os.path.join(out, "run.json")
+    if not resume:
+        if os.path.exists(path):
+            raise Refused(f"{out} holds a run already: --resume it, or choose another --out")
+        return meta, {}
+    try:
+        old = _read_json(path)
+        done = read_verdicts(out)
+    except (OSError, ValueError) as e:
+        raise Refused(f"cannot resume {out}: {e}") from None
+    for key in ("label", "profile", "commit", "ref", "tests"):
+        value = old.get(key) if isinstance(old, dict) else None
+        if value != meta[key]:
+            raise Refused(f"cannot resume {out}: its {key} is {value!r}, not {meta[key]!r}")
+    return old, done
+
+
+def _rows_exit(rows):
+    return 1 if any(row.state == "LOST" for row in rows.values()) else 0
+
+
+def run_profile(profile: str, commit: str, ref: str, out: str, tests: list[str],
+                label: str | None = None, resume: bool = False) -> int:
+    '''proof.py run: returns its exit status (see the module docstring).'''
+    p = PROFILES[profile]
+    label = label or f"{p.name}-{commit[:10]}"
+    awake, loaded, problems = None, False, []
+    try:
+        try:
+            _check_args(commit, tests, label)
+            tests = sorted(tests)
+            meta, done = _open_run(out, {
+                "label": label, "profile": p.name, "commit": commit, "ref": ref, "api": p.api,
+                "container": p.container, "image_id": None, "manifest_sha256": None, "aslr": None,
+                "warmup": None, "concurrency": p.concurrency, "stress": p.stress, "cpus": p.cpus,
+                "started_utc": _utc(), "finished_utc": None, "tests": tests}, resume)
+            todo = tests_to_run(tests, done)
+            if not todo:
+                print(f"proof.py: {out}: every test has a verdict", file=sys.stderr)
+                return _rows_exit(done)
+            awake = _keep_awake()
+            _check_replica(p)
+            identity = container_identity(p.container)
+            if resume and (meta["image_id"], meta["manifest_sha256"]) != identity:
+                raise Refused(f"cannot resume {out}: the run's image is {meta['image_id']} with manifest "
+                              f"{meta['manifest_sha256']}, the replica's {identity[0]} with {identity[1]} (H40)")
+            stamp = _stamp()
+            os.makedirs(os.path.join(out, "tests"), exist_ok=True)
+            meta["warmup"] = _warmup(p, commit, ref, out, f"{label}-warmup-{stamp}")
+            meta.update(image_id=identity[0], manifest_sha256=identity[1], aslr=2, finished_utc=None)
+            write_verdicts(out, list(done.values()))
+            _write_atomic(os.path.join(out, "run.json"), json.dumps(meta, indent=1) + "\n")
+            loaded = True
+            _load(p)
+        except Refused as e:
+            print(f"proof.py: {e}", file=sys.stderr)
+            return 2
+        number = {test: n for n, test in enumerate(tests, 1)}
+        lock = threading.Lock()
+
+        def run_one(test):
+            if test in done:
+                _shelve(out, done[test])
+            row = _replica_row(p, commit, ref, out, test, f"{label}-{stamp}-{number[test]:04d}")
+            with lock:
+                done[test] = row
+                write_verdicts(out, list(done.values()))
+            print(f"{test}\t{row.state}", flush=True)
+            return row
+
+        run_window(todo, p.concurrency, run_one)
+    finally:
+        if loaded:
+            problems = _unload(p)
+        for problem in problems:
+            print(f"proof.py: {problem}", file=sys.stderr)
+        if awake is not None:
+            awake.terminate()
+    meta["finished_utc"] = _utc()
+    _write_atomic(os.path.join(out, "run.json"), json.dumps(meta, indent=1) + "\n")
+    return max(_rows_exit(done), 1 if problems else 0)
+
+
+def _parser():
+    p = argparse.ArgumentParser(prog="proof.py", description="Run, restore and deliver determinism proof runs.")
+    sub = p.add_subparsers(dest="command", required=True)
+
+    s = sub.add_parser("run", help="run a test set on a replica under a profile")
+    s.add_argument("--profile", required=True, choices=sorted(PROFILES))
+    s.add_argument("--commit", required=True, help="full 40-hex SHA")
+    s.add_argument("--ref", required=True, help="branch or full SHA the replica fetches")
+    s.add_argument("--out", required=True, help="the run directory")
+    s.add_argument("--tests-from", help="one full test name per line")
+    s.add_argument("--resume", action="store_true", help="continue the run in --out")
+
+    sub.add_parser("restore", help="remove the stress and a CPU quota left on ap-build-local")
+
+    s = sub.add_parser("desktop", help="deliver a run for review")
+    s.add_argument("run_dir")
+    s.add_argument("dest")
+    s.add_argument("--lane", required=True)
+    return p
+
+
+def main(argv=None):
+    try:
+        args = _parser().parse_args(argv)
+    except SystemExit as e:
+        return e.code
+    if args.command == "restore":
+        return restore()
+    if args.command == "desktop":
+        try:
+            desktop(args.run_dir, args.dest, args.lane)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            print(f"proof.py: {e}", file=sys.stderr)
+            return 1
+        print(f"delivered: {args.dest}")
+        return 0
+    if not args.tests_from:
+        print(f"proof.py: --tests-from is required for the {args.profile} profile", file=sys.stderr)
+        return 2
+    try:
+        with open(args.tests_from, encoding="utf-8") as f:
+            tests = [line.strip() for line in f if line.strip()]
+    except OSError as e:
+        print(f"proof.py: {e}", file=sys.stderr)
+        return 2
+    try:
+        return run_profile(args.profile, args.commit, args.ref, args.out, tests, resume=args.resume)
+    except Exception:
+        traceback.print_exc()
+        print("proof.py: the run stopped early; fix the cause, then --resume it", file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())
