@@ -87,6 +87,10 @@ $DET/devbox.sh python3 -m pytest -q Tools/autotest/unittest/<file>.py
   autotest run there (start the devbox command with `rm -rf logs;`). SITL
   started by hand in the worktree, for example with `sim_vehicle.py`, leaves
   one, and the harness symlinks `logs` into its run directory.
+- **`logs` symlink (T17b).** Run `rm logs` in a worktree before starting SITL
+  by hand there: autotest runs leave `logs` as a symlink into their last run
+  directory (`detrun/<test>-*/logs`), where that SITL's logs would otherwise
+  land.
 
 ## gtests.sh
 
