@@ -53,6 +53,9 @@ $DET/devbox.sh build/sitl/tests/<test_binary>
 $DET/devbox.sh python3 -m pytest -q Tools/autotest/unittest/<file>.py
 ```
 
+- **Build volume (RT-180).** Set `DETFIX_BUILD_VOLUME` to give each worktree its
+  own build volume (`detfix-build-<unit>`), so parallel builds never share
+  `build/`; `gtests.sh` passes it through because it execs `devbox.sh`.
 - **Quoting (H8).** devbox joins its arguments with spaces and `bash -lc`
   parses the result again. Pass one quoted command string whenever an argument
   contains spaces: `$DET/devbox.sh 'python3 -m pytest -q -k "not panic" <file>'`.
