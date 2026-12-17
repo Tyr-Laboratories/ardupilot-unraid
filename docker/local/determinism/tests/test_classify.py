@@ -39,10 +39,13 @@ class ClassifyTest(unittest.TestCase):
         self.tmp = tmp.name
 
     def run_dir(self, root, name, rows, bins=BIN, commit=None, image_id=None):
-        '''A run directory with one row per (test, state, log text); each log is ID + "\\n" + text. commit and
-        image_id, when given, go into its run.json.'''
+        '''A run directory with one row per (test, state, log text); each log is ID + "\\n" + text, and a text of
+        None is no test.log. commit and image_id, when given, go into its run.json.'''
         path = os.path.join(root, name)
-        make_run(path, {test: (state, dict(bins), ID + "\n" + text) for test, state, text in rows})
+        make_run(path, {test: (state, dict(bins), ID + "\n" + (text or "")) for test, state, text in rows})
+        for test, _, text in rows:
+            if text is None:
+                os.remove(os.path.join(path, "tests", test[len("test."):], "test.log"))
         with open(os.path.join(path, "run.json"), encoding="utf-8") as f:
             meta = json.load(f)
         meta.update({k: v for k, v in (("commit", commit), ("image_id", image_id)) if v is not None})
@@ -102,6 +105,14 @@ class ClassifyTest(unittest.TestCase):
         for name, kwargs, cls in cases:
             with self.subTest(name):
                 self.assertEqual(self.classify_one(**kwargs).cls, cls)
+
+    def test_no_log(self):
+        # C1: stock runs without a test.log reach the "no log" placeholder on that side, a det failure message
+        # that reads "no log" reaches it on the other, and the placeholder matches nothing, not even itself
+        no_log = 'FAILED: "X (d)": ' + classify.NO_LOG + ' (see /p)'
+        r = self.classify_one(det=("FAILURE", no_log), stock=[("FAILURE", None)] * 2, universe=True)
+        self.assertEqual((r.det_sig, r.stock_sig), (classify.NO_LOG, classify.NO_LOG + " | " + classify.NO_LOG))
+        self.assertEqual((r.cls, r.why), ("UNEXPLAINED", "stock fails differently"))
 
     def test_layer_defect_note(self):
         # LAYER-DEFECT's why notes when the other control run fails with the same normalized signature
