@@ -428,6 +428,26 @@ class ProofTest(unittest.TestCase):
             "['-c', 'Plane']", "['x.py']", "empty marker " + prefix + "12", "['y.py']",
             "unreadable marker " + prefix + "14", "empty marker " + prefix + "15"]))
 
+    def test_user_site_plant(self):
+        # WP8 hostile fix, round 1: hostile/user-site/usercustomize.py, as the user site-packages of a Python
+        # program, leaves the plant check's marker (the program's argv) when the program starts, and none with
+        # PYTHONNOUSERSITE=1. Its marker path is moved under the test's directory
+        base = os.path.join(self.tmp, "userbase")
+        env = {name: value for name, value in os.environ.items() if name != "PYTHONNOUSERSITE"}
+        env["PYTHONUSERBASE"] = base
+        site = subprocess.run([sys.executable, "-c", "import site; print(site.getusersitepackages())"], env=env,
+                              stdout=subprocess.PIPE, text=True, check=True).stdout.strip()
+        self.assertTrue(site.startswith(base + os.sep), site)
+        os.makedirs(site)
+        prefix = os.path.join(self.tmp, "hostile-plant-mavextra.")
+        plant = read(os.path.join(DET_DIR, "hostile", "user-site", "usercustomize.py"))
+        self.assertEqual(plant.count(proof.MARKERS), 1)
+        write(os.path.join(site, "usercustomize.py"), plant.replace(proof.MARKERS, prefix).encode())
+        subprocess.run([sys.executable, "-c", "pass", "loaded"], env=env, check=True)
+        subprocess.run([sys.executable, "-c", "pass", "not loaded"], env=dict(env, PYTHONNOUSERSITE="1"), check=True)
+        markers = sorted(name for name in os.listdir(self.tmp) if name.startswith("hostile-plant-mavextra."))
+        self.assertEqual([read(os.path.join(self.tmp, name)) for name in markers], ["['-c', 'loaded']\n"])
+
     def test_verdicts_roundtrip(self):
         run = os.path.join(self.tmp, "run")
         os.makedirs(run)

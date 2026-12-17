@@ -48,8 +48,13 @@ services:
       - shared-ardupilot:/data/shared-ardupilot:rw
       - buildlogs:/data/buildlogs:rw
       # The service's HOME is /home/ardupilot (supervisord.conf), so pymavlink
-      # finds these plants unless the harness gives itself another HOME.
+      # finds these plants unless the process has another HOME: the harness's
+      # own, or the service's clean one for the repository's code.
       - ./pymavlink-home:/home/ardupilot/.pymavlink:ro
+      # The service user's user site-packages, for the image's Python 3.10:
+      # a usercustomize that leaves the same marker when a Python program of
+      # that user starts there without PYTHONNOUSERSITE.
+      - ./user-site:/home/ardupilot/.local/lib/python3.10/site-packages:ro
       # The Tyr fork checkout, read-only, as for ap-build-local.
       - ${EXTPOS_REPO:?set EXTPOS_REPO}:/host/extpos:ro
 

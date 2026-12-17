@@ -152,6 +152,15 @@ import sys
 with open(%(marker)r, "a") as f:
     f.write(repr(sys.argv) + "\\n")
 '''
+# Stands in for a test's autotest.py: prints whether its Python reads the user
+# site-packages
+USER_SITE_AUTOTEST = '''\
+import json
+import os
+import sys
+
+print("SEEN " + json.dumps({"PYTHONNOUSERSITE": os.environ.get("PYTHONNOUSERSITE"), "flag": sys.flags.no_user_site}))
+'''
 # Stand in for Tools/autotest for the service's suite listing: autotest.py
 # imports pymavlink, as the real one does, and has one suite with one test
 LISTING_AUTOTEST = '''\
@@ -915,6 +924,34 @@ class TestRunner(unittest.TestCase):
         self.assertEqual(test["state"], "ERROR")
         self.assertIn(f"\nUnexpected error: {tmp / 'missing'}, the clean environment's git config", test["log"])
         self.assertEqual(app._build_failures, {})
+
+    def test_test_process_has_no_user_site(self):
+        '''a test's own process starts with PYTHONNOUSERSITE=1: its Python
+        would otherwise run the .pth files and usercustomize in the service
+        user's user site-packages before its autotest.py re-execs under
+        harness_env. A usercustomize planted there leaves no marker (WP8
+        hostile fix, round 1).'''
+        tmp = self.tmpdir()
+        marker, variables = self.service_environment(tmp)
+        site = Path(variables["HOME"], ".local", "lib", f"python{sys.version_info[0]}.{sys.version_info[1]}",
+                    "site-packages")
+        site.mkdir(parents=True)
+        (site / "usercustomize.py").write_text(PLANTED_MAVEXTRA % {"marker": str(marker)})
+        wt = tmp / "worktrees" / "plane-1"
+        (wt / "Tools" / "autotest").mkdir(parents=True)
+        (wt / "Tools" / "autotest" / "autotest.py").write_text(USER_SITE_AUTOTEST)
+        template = tmp / "build_templates" / "bld-0-plane"
+        template.mkdir(parents=True)
+
+        async def copy(*args):
+            return wt
+        self.stub_service(tmp, template, copy)
+        self.record("plane-1")
+        self.run_tests("plane-1")
+        self.assertEqual(self.markers(marker), "")
+        self.assertEqual(self.seen(app.tests["plane-1"]), {"PYTHONNOUSERSITE": "1", "flag": 1})
+        subprocess.run([sys.executable, "-c", "pass"], check=True)      # the plant is live
+        self.assertEqual(self.markers(marker), "['-c']\n")
 
     @staticmethod
     def markers(marker):

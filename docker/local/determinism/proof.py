@@ -56,17 +56,17 @@ CPU inside the container (E2); throttled 16, with the container held to 2
 CPUs by docker update --cpus 2, removed afterwards by recreating the container
 (--cpus 0 keeps the quota). MAX_SITL_INSTANCES=19 leaves 16 usable slots.
 hostile runs 16 at a time on the hostile replica (hostile/, port 8001), which
-must run the local replica's image and manifest (H40); its pymavlink plants
-leave markers, and every marker (an empty or unreadable one included) is a
-violation (exit 1): no service process may load a plant. The markers live on
-a tmpfs that a stop or restart empties, so they are read whenever a window
-ends, stopped early included, and each reading is merged with the run's
-earlier ones, never replacing them; a reading that fails, by a non-zero exit
-or an error, is a violation. A reading that covers batches whose markers were
-never stored (a window's warm-up and the tests it started) needs the run's
-sentinel, written before each invocation's warm-up, to be there still; if it
-is gone, their markers were lost, a violation (N1). othercpu runs
-SMOKE_SUBSET by default, 4 at a time, each test in a throwaway
+must run the local replica's image and manifest (H40); its plants (for
+pymavlink and the user site) leave markers, and every marker (an empty or
+unreadable one included) is a violation (exit 1): no service process may load
+a plant. The markers live on a tmpfs that a stop or restart empties, so they
+are read whenever a window ends, stopped early included, and each reading is
+merged with the run's earlier ones, never replacing them; a reading that
+fails, by a non-zero exit or an error, is a violation. A reading that covers
+batches whose markers were never stored (a window's warm-up and the tests it
+started) needs the run's sentinel, written before each invocation's warm-up,
+to be there still; if it is gone, their markers were lost, a violation (N1).
+othercpu runs SMOKE_SUBSET by default, 4 at a time, each test in a throwaway
 ap-build-local:latest container with SITL under qemu-aarch64 -cpu max
 (othercpu/run_one.sh), on the template the warm-up built; its row is LOST
 unless the watcher saw SITL under the wrapper and never saw it running

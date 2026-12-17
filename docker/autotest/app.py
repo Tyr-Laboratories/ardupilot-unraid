@@ -1228,6 +1228,10 @@ async def run_test_async(test_id: str, vehicle: str, test_target: str,
         # statustext dedup hashes can vary between batches and produce
         # different message timing — a real source of batch flakiness.
         "PYTHONHASHSEED": "0",
+        # WP8 hostile fix: the test's Python starts in the service user's HOME,
+        # so it would run that user's site-packages (.pth files, usercustomize)
+        # before autotest.py re-execs under harness_env
+        "PYTHONNOUSERSITE": "1",
     }
 
     pinned_commit = commit  # --commit flag from client (None if not pinned)

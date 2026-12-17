@@ -513,9 +513,18 @@ volumes, set up so that every host difference found is present at once:
   `SITL_WATCHDOG_RESET`, `SITL_PANIC_EXIT` and `MAVLINK_DIALECT`;
 - `hostile/pymavlink-home` planted as the service's `~/.pymavlink`: a custom
   mode map, and a `mavextra.py` that leaves a marker whenever pymavlink loads
-  it. Any marker is a violation: the service runs the repository's code for
-  itself, its builds and suite listings, with another HOME (`_clean_env` in
-  `docker/autotest/app.py`), and the harness makes its own.
+  it;
+- `hostile/user-site` planted as the service user's user site-packages
+  (`~/.local/lib/python3.10/site-packages`, for the image's Python): a
+  `usercustomize.py` that leaves the same marker whenever a Python program of
+  that user starts there with the user site enabled.
+
+Any marker is a violation. The service runs the repository's code for itself,
+its builds and suite listings, with another HOME (`_clean_env` in
+`docker/autotest/app.py`). The service itself and a test's own process run
+with `PYTHONNOUSERSITE=1`, and the harness makes its own environment. A
+`docker exec --user ardupilot` Python command on the hostile replica leaves a
+marker too.
 
 A hostile run refuses another image or manifest than `ap-build-local`'s, so
 recreate it (`up -d --force-recreate`) after rebuilding that image. Never
