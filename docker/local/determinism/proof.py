@@ -665,9 +665,10 @@ def _plant_check(p, out, meta):
     written before each invocation's warm-up, is still there once the markers
     are read (N1): every such window ran its warm-up and the tests in its
     rows, each recorded before its batch started. If it is gone, /tmp was
-    emptied or cleared since, and their markers are lost, a violation. The
-    violations and the windows' plants are written together, before
-    anything is printed (PD).'''
+    emptied or cleared since, and their markers are lost, a violation; a
+    sentinel check that fails is one too, recorded as unverifiable (F2).
+    Either way those windows are not counted clean. The violations and the
+    windows' plants are written together, before anything is printed (PD).'''
     pending = [window for window in meta["windows"] if window.get("plants") is None]
     failed, text = _failed([DOCKER, "exec", p.container, "sh", "-c", PLANT_READ])
     lines = [line for line in text.splitlines() if line.strip()] if not failed else []
@@ -675,12 +676,15 @@ def _plant_check(p, out, meta):
     path = os.path.join(out, "plant-markers.txt")
     merged = _union(_read_lines(path) or [], lines)
     _write_atomic(path, "".join(line + "\n" for line in merged))
-    sentinel = SENTINELS + meta["plant_sentinel"]
+    sentinel, batches = SENTINELS + meta["plant_sentinel"], sum(1 + len(window["rows"]) for window in pending)
     gone = _failed([DOCKER, "exec", p.container, "test", "-f", sentinel])[0] if pending else ""
-    if gone:
-        found.append(f"plant evidence lost: {sentinel} not found on {p.container} (test -f {gone}), so its /tmp was "
-                     f"emptied or cleared after the sentinel was written; the markers of "
-                     f"{sum(1 + len(window['rows']) for window in pending)} batches (warm-ups and tests) were never stored")
+    if gone == "exit 1":        # the check ran and found no sentinel
+        found.append(f"plant evidence lost: {sentinel} not found on {p.container} (test -f exit 1), so its /tmp was "
+                     f"emptied or cleared after the sentinel was written; the markers of {batches} batches "
+                     f"(warm-ups and tests) were never stored")
+    elif gone:                  # the check itself failed (F2): nothing was observed about /tmp
+        found.append(f"plant evidence unverifiable: the sentinel check failed ({gone}), so whether {p.container}'s "
+                     f"/tmp kept the markers of {batches} batches (warm-ups and tests) is unknown")
     meta["plant_violations"] = _union(_union(meta.get("plant_violations") or [], plant_violations(merged)), found)
     for window in pending:
         if gone or not failed:

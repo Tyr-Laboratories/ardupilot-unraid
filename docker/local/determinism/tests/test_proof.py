@@ -14,6 +14,7 @@ import io
 import itertools
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -54,6 +55,10 @@ def lost(batches):
     """The lost-evidence violation for this many unstored batches, as a regex."""
     return (r"^plant evidence lost: /tmp/hostile-plant-run\.[0-9a-f]{32} not found on ap-build-hostile \(test -f "
             rf"exit 1\), .*; the markers of {batches} batches \(warm-ups and tests\) were never stored$")
+
+
+UNVERIFIABLE = ("plant evidence unverifiable: the sentinel check failed ({}), so whether ap-build-hostile's /tmp kept "
+                "the markers of {} batches (warm-ups and tests) is unknown")
 
 
 class BreakOnce(io.StringIO):
@@ -142,7 +147,8 @@ class FakeHost:
         self.manifests = {"ap-build-local": MANIFEST, HOSTILE: MANIFEST}
         self.latest = (IMG, MANIFEST)    # ap-build-local:latest's ID and manifest sha256
         self.markers, self.plants, self.markers_readable = {}, {}, True
-        self.sentinels, self.read_raises = {}, False
+        self.sentinels, self.read_raises = {}, None     # read_raises: what the plant read raises
+        self.sentinel_fails = None       # what the sentinel check raises, or the exit status it gives
         self.wipe_on = set()             # the hostile replica's /tmp is emptied right after these tests run
         self.templates, self.othercpu = set(), {}
 
@@ -238,13 +244,17 @@ class FakeHost:
             self.wipe(container)
             return self.done()
         if args == ["sh", "-c", proof.PLANT_READ]:
-            if self.read_raises:
-                raise OSError("docker exec of the plant read failed")
+            if self.read_raises is not None:
+                raise self.read_raises
             return self.done(0, "".join(self.markers.get(container, []))) if self.markers_readable else self.done(1)
         if args[0] == "touch" and len(args) == 2 and args[1].startswith(proof.SENTINELS):
             self.sentinels.setdefault(container, set()).add(args[1])
             return self.done()
         if args[:2] == ["test", "-f"]:
+            if isinstance(self.sentinel_fails, BaseException):
+                raise self.sentinel_fails
+            if self.sentinel_fails is not None:
+                return self.done(self.sentinel_fails)
             return self.done(0 if args[2] in self.sentinels.get(container, set()) else 1)
         if args[:2] == ["test", "-x"]:
             return self.done(0 if args[2] in self.templates else 1)
@@ -1039,12 +1049,13 @@ class RunTest(unittest.TestCase):
         # exit 3 whose end-of-window reading raised too: that reading is a violation at once, like a non-zero
         # exit; after /tmp is emptied, the window's markers (warm-up, A and B) are lost, a second one
         not_read = "plant markers not read: docker exec ap-build-hostile: OSError: docker exec of the plant read failed"
-        self.host.plants, self.host.crash_on, self.host.read_raises = {A: PLANTED + "\n"}, {B}, True
+        self.host.plants, self.host.crash_on = {A: PLANTED + "\n"}, {B}
+        self.host.read_raises = OSError("docker exec of the plant read failed")
         out = self.out("exit3")
         self.assertEqual(self.main(argv(out)), 3)
         self.assertEqual(meta_of(out)["plant_violations"], [not_read])
         self.host.wipe(HOSTILE)
-        self.host.plants, self.host.crash_on, self.host.read_raises = {}, set(), False
+        self.host.plants, self.host.crash_on, self.host.read_raises = {}, set(), None
         self.assertEqual(self.main(argv(out) + ["--resume"]), 1)
         violations = meta_of(out)["plant_violations"]
         self.assertEqual((len(violations), violations[0]), (2, not_read))
@@ -1052,12 +1063,13 @@ class RunTest(unittest.TestCase):
         self.assertEqual([w["plants"] for w in meta_of(out)["windows"]], ["lost", "read"])
         self.assertIn("plant violations: " + "; ".join(violations), self.lane(out, "exit3"))
         # PB: the same with no row landed (A's fetch raises): A's batch is in the window from its start
-        self.host.plants, self.host.crash_on, self.host.read_raises = {A: PLANTED + "\n"}, {A}, True
+        self.host.plants, self.host.crash_on = {A: PLANTED + "\n"}, {A}
+        self.host.read_raises = OSError("docker exec of the plant read failed")
         out = self.out("pb")
         self.assertEqual(self.main(argv(out)), 3)
         self.assertEqual((meta_of(out)["plant_violations"], meta_of(out)["windows"][0]["rows"]), ([not_read], [A]))
         self.host.wipe(HOSTILE)
-        self.host.plants, self.host.crash_on, self.host.read_raises = {}, set(), False
+        self.host.plants, self.host.crash_on, self.host.read_raises = {}, set(), None
         self.assertEqual(self.main(argv(out) + ["--resume"]), 1)
         violations = meta_of(out)["plant_violations"]
         self.assertEqual((len(violations), violations[0]), (2, not_read))
@@ -1129,6 +1141,53 @@ class RunTest(unittest.TestCase):
         self.assertEqual(len(lost_now), 1, lost_now)
         self.assertRegex(lost_now[0], lost(1))
         self.assertEqual(meta_of(out)["load_problems"], [])
+
+    def test_plant_evidence_resume_warmup(self):
+        # F1: a resume writes the sentinel before its warm-up too. Its warm-up plants a marker and /tmp is
+        # emptied right after it, while the resume goes on: the window's end finds the sentinel gone
+        argv = self.hostile_a_then_b()
+        self.host.results[B] = ("FAILURE", ID + "\n" + BUILD_ERROR, {})
+        out = self.out("resume-warm")
+        self.assertEqual(self.main(argv(out)), 1)               # B is LOST; the window's markers stored, clean
+        warm = "['Tools/autotest/autotest.py', 'test.Plane.GetCapabilities']\n"
+        self.host.results[B], self.host.plants, self.host.wipe_on = GOOD, {WARM: warm}, {WARM}
+        self.assertEqual(self.main(argv(out) + ["--resume"]), 1)
+        violations = meta_of(out)["plant_violations"]
+        self.assertEqual(len(violations), 1, violations)
+        self.assertRegex(violations[0], lost(2))                # the resume's warm-up and B
+        self.assertEqual([w["plants"] for w in meta_of(out)["windows"]], ["read", "lost"])
+
+    def test_plant_read_undecodable(self):
+        # F1: a plant read whose output does not decode (a ValueError from the read) is a recorded violation, as
+        # a non-zero exit is, and the run exits 1
+        argv = self.hostile_a_then_b()
+        self.host.read_raises = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        out = self.out("undecodable")
+        self.assertEqual(self.main(argv(out)), 1)
+        self.assertEqual(meta_of(out)["plant_violations"], [
+            "plant markers not read: docker exec ap-build-hostile: UnicodeDecodeError: 'utf-8' codec can't decode "
+            "byte 0xff in position 0: invalid start byte"])
+
+    def test_plant_sentinel_check_fails(self):
+        # F2: a sentinel check that ran and found no sentinel records that /tmp was emptied; one that failed (an
+        # error raised, or docker's own exit status) records that it failed. Either is a violation: the window is
+        # not counted clean, and the run exits 1
+        argv = self.hostile_a_then_b()
+        for name, setup, expected in (
+                ("not found", lambda: self.host.wipe_on.add(B), lost(3)),
+                ("raised", lambda: setattr(self.host, "sentinel_fails", OSError("fork failed")),
+                 "^" + re.escape(UNVERIFIABLE.format("OSError: fork failed", 3)) + "$"),
+                ("docker failed", lambda: setattr(self.host, "sentinel_fails", 125),
+                 "^" + re.escape(UNVERIFIABLE.format("exit 125", 3)) + "$")):
+            with self.subTest(name):
+                self.host.wipe_on, self.host.sentinel_fails = set(), None
+                setup()
+                out = self.out(name)
+                self.assertEqual(self.main(argv(out)), 1)
+                violations = meta_of(out)["plant_violations"]
+                self.assertEqual(len(violations), 1, violations)
+                self.assertRegex(violations[0], expected)
+                self.assertEqual([w["plants"] for w in meta_of(out)["windows"]], ["lost"])
 
     def test_plant_evidence_kept(self):
         # N1: a correct run is never refused. The markers were stored, then the container restarted: the
