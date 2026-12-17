@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import time
 import traceback
@@ -295,6 +296,45 @@ def _worker_cpu_affinity():
             os.sched_setaffinity(0, set(cpus[1:]))
     except (AttributeError, OSError):
         pass
+
+
+def _state_for_returncode(rc: int) -> str:
+    """A test's final state from autotest.py's exit code: 0 is SUCCESS; 3
+    (autotest's infrastructure-error exit) or a negative code (killed by a
+    signal) is ERROR; anything else is FAILURE."""
+    if rc == 0:
+        return "SUCCESS"
+    if rc == 3 or rc < 0:
+        return "ERROR"
+    return "FAILURE"
+
+
+def _result_line(rc: int) -> str:
+    """The log line that records a test's exit code."""
+    state = _state_for_returncode(rc)
+    if state == "SUCCESS":
+        return "\nAll tests passed!\n"
+    if state == "ERROR":
+        return f"\nInfrastructure error (exit code {rc})\n"
+    return f"\nTests failed (exit code {rc})\n"
+
+
+def _kill_test_processes(test_id: str, proc) -> None:
+    """RT-174: once a test has ended or been cancelled, kill its session's
+    process group and any process whose executable or working directory is
+    in its worktree, so no SITL outlives its test."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    root = WORKTREES_DIR / test_id
+    for p in psutil.process_iter(["exe", "cwd"]):
+        paths = [Path(x) for x in (p.info["exe"], p.info["cwd"]) if x]
+        if any(x == root or root in x.parents for x in paths):
+            try:
+                p.kill()
+            except psutil.Error:
+                pass
 
 
 async def run_cmd(cmd: list[str], cwd: str | Path | None = None,
@@ -1148,6 +1188,7 @@ async def run_test_async(test_id: str, vehicle: str, test_target: str,
                 cwd=wt_path,
                 env=run_env,
                 preexec_fn=_worker_cpu_affinity,
+                start_new_session=True,
             )
             test_info["process"] = proc
 
@@ -1162,17 +1203,14 @@ async def run_test_async(test_id: str, vehicle: str, test_target: str,
                     await flush_log(test_info)
 
             await proc.wait()
+            _kill_test_processes(test_id, proc)
             test_info["process"] = None
         finally:
             # Return instance slot to pool
             sitl_instance_pool.put_nowait(instance_num)
 
-        if proc.returncode == 0:
-            _set_state(test_info, "SUCCESS")
-            test_info["log"] += "\nAll tests passed!\n"
-        else:
-            _set_state(test_info, "FAILURE")
-            test_info["log"] += f"\nTests failed (exit code {proc.returncode})\n"
+        _set_state(test_info, _state_for_returncode(proc.returncode))
+        test_info["log"] += _result_line(proc.returncode)
 
     except asyncio.CancelledError:
         _set_state(test_info, "CANCELLED")
@@ -1632,7 +1670,7 @@ async def cancel_test(test_id: str):
 
     proc = t.get("process")
     if proc:
-        proc.kill()
+        _kill_test_processes(t["test_id"], proc)
     task = t.get("task")
     if task and not task.done():
         task.cancel()
@@ -1713,7 +1751,7 @@ async def cancel_batch(batch_id: str):
             continue
         proc = t.get("process")
         if proc:
-            proc.kill()
+            _kill_test_processes(t["test_id"], proc)
         task = t.get("task")
         if task and not task.done():
             task.cancel()
