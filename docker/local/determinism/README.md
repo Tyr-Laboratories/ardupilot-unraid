@@ -336,10 +336,11 @@ harshest profiles. Their unit tests run with the rest (see Tests, above).
 
 | Path | Holds |
 |---|---|
-| `run.json` | `label`, `profile`, `commit`, `ref`, `api`, `container`, `image_id`, `manifest_sha256`, `aslr`, `warmup`, `concurrency`, `stress`, `cpus`, `started_utc`, `finished_utc`, `tests`; the hostile profile adds `plant_violations` |
+| `run.json` | `label`, `profile`, `commit`, `ref`, `api`, `container`, `image_id`, `manifest_sha256`, `aslr`, `warmup`, `concurrency`, `stress`, `cpus`, `load_problems`, `started_utc`, `finished_utc`, `tests`; the hostile profile adds `plant_violations` |
 | `verdicts.tsv` | `test`, `state`, `batch`, `test_id`, `wall_s`: one row per test |
-| `tests/<Family>.<Test>/` | the row's test: `test.log` and `dataflash/*.BIN` (othercpu adds `rc` and `native-sitl.txt`) |
+| `tests/<Family>.<Test>/` | the row's test: `test.log` and `dataflash/*.BIN` (othercpu adds `rc`, `native-sitl.txt` and `wrapped-sitl.txt`) |
 | `raw/<batch>/` | each batch as fetched; its test moves to `tests/`, except the warm-up's |
+| `plant-markers.txt` | hostile: every plant marker line read from the hostile replica, merged across invocations |
 
 - `image_id` is the image the tests ran in, and `manifest_sha256` the sha256 of
   its `/etc/ardupilot/image-manifest.txt`. Two runs compare only when both
@@ -349,6 +350,15 @@ harshest profiles. Their unit tests run with the rest (see Tests, above).
 - `warmup` is the `batch` and `state` of the run's unloaded
   `test.Plane.GetCapabilities`, which built the commit before any load (H12).
   It is delivered, but never a row.
+- `load_problems` lists what the end checks of every invocation that ran rows
+  found wrong with its load (a stress that was not running, a quota left in
+  place), merged across invocations, never replaced.
+- `finished_utc` is set once the end checks ran; until then the run is
+  unfinished.
+- `plant_violations` (hostile) is every marker the plant check found that is
+  not the service's own suite listing (an empty or unreadable marker
+  included), merged with the run's earlier readings: the markers sit on a
+  tmpfs that a stop or restart empties.
 - A row's `state` is SUCCESS, FAILURE or ERROR, or LOST when the test has no
   verdict: no `test.log`, a build error (a wall-clock build timeout is never a
   verdict), an ERROR that is not autotest's infrastructure exit, or a test that
@@ -370,20 +380,30 @@ proof.py desktop RUN_DIR DEST --lane TEXT
 - `run` first requires the profile's replica to be ready, idle
   (`running_count` 0), without a CPU quota (`NanoCpus` 0) and without the
   stress running, with `kernel.randomize_va_space` 2; otherwise it exits 2
-  without a row. It then builds the commit with the unloaded warm-up, applies
-  the profile's load, and runs each test as its own batch, at most the
-  profile's concurrency at a time, fetching each into `DIR`.
-  - Exit 0: every row is a verdict. 1: a LOST row, a plant violation, or a load
-    that was not as the profile says or was not removed. 2: a precondition
-    failed. 3: the run stopped early (fix the cause, then `--resume`).
+  without a row. It then builds the commit with the unloaded warm-up; a
+  16-at-a-time profile also needs the warm-up's log to report 16 usable SITL
+  slots. It applies the profile's load and checks that it is there (one stress
+  worker per CPU; cpu.max `200000 100000`), else removes it and exits 2. Then
+  it runs each test as its own batch, at most the profile's concurrency at a
+  time, fetching each into `DIR`.
+  - The exit is what `run.json` records, for every invocation: 0 when every
+    row is a verdict, the run finished, it recorded no load problem and (for
+    hostile) its plant check found no violation; 1 otherwise. 2: a
+    precondition failed. 3: the run stopped early (fix the cause, then
+    `--resume`).
   - `--resume` continues `DIR` on the same image: only the tests with no row
-    or a LOST row run, never a verdict.
+    or a LOST row run, never a verdict. With none left it runs nothing on the
+    replica, except the end checks of a run that never finished them (the
+    unload check and, for hostile, the plant check).
   - Deliver every run that exits 0 or 1, since a LOST row is evidence too (J8):
     `...; r=$?; [ $r -le 1 ] && python3 $DET/proof.py desktop ...`.
 - `restore` stops the stress and removes a CPU quota left on `ap-build-local`
   (recreating its container), after an interrupted run.
-- `desktop` delivers a run: `DEST/GREEN|RED/<Family>.<Test>.{BIN,txt}`, the
-  warm-up in `DEST/WARMUP/`, and the lane appended to `dirname(DEST)/README.md`.
+- `desktop` delivers a finished run: `DEST/GREEN|RED/<Family>.<Test>.{BIN,txt}`,
+  the warm-up in `DEST/WARMUP/`, and the lane appended to
+  `dirname(DEST)/README.md`, with the run's load problems and plant violations
+  when it recorded any. It refuses (exit 2, one line, nothing written) a run
+  that has not finished or whose `run.json` or verdicts cannot be read.
 
 | Profile | Runs on | At a time | What changes |
 |---|---|---|---|
@@ -391,7 +411,7 @@ proof.py desktop RUN_DIR DEST --lane TEXT
 | saturated | ap-build-local | 16 | one busy loop per CPU inside the container (`detfix-stress`), stopped afterwards |
 | throttled | ap-build-local | 16 | `docker update --cpus 2`; afterwards the container is recreated (`--cpus 0` keeps the quota), and `NanoCpus` 0 and cpu.max `max 100000` are checked |
 | hostile | ap-build-hostile (port 8001) | 16 | the hostile replica, below |
-| othercpu | throwaway containers | 4 | `SMOKE_SUBSET` by default, with SITL under `qemu-aarch64 -cpu max` on the template the warm-up built; a watcher makes a row LOST if it sees SITL running natively |
+| othercpu | throwaway containers | 4 | `SMOKE_SUBSET` by default, with SITL under `qemu-aarch64 -cpu max` on the template the warm-up built; a row is LOST unless the watcher saw SITL under the wrapper and never saw it running natively |
 
 ### SITL slots
 
@@ -415,8 +435,13 @@ DET-UNSTABLE, INFRA, INTENTIONAL, LAYER-DEFECT, UNEXPLAINED, TEST-DEFECT,
 FORK-DEFECT; then, for a stock test, UNEXPLAINED, FORK-BEHAVIOR, ENV,
 STOCK-ALSO-FAILS or UNEXPLAINED; otherwise FORK-ONLY-FAILS. The script's
 docstring defines each. D2 fails on any LAYER-DEFECT; D3 on any DET-UNSTABLE,
-INFRA or UNEXPLAINED. It exits 0 only when both pass. `classify.py signatures
-DIR` lists each RED's failure signature.
+INFRA or UNEXPLAINED. It exits 0 only when both pass, 1 when either fails, and
+2 when it cannot classify: an unreadable run or a `--det` with no rows, a stock
+universe that is empty or holds a name that is not a full Plane or QuadPlane
+test, a directory given twice, a control run not at 331c156c7c or a stock run
+not at 74c45fc973 (each run's `run.json` `commit`), or a control or stock run
+on another image than `--det`'s. A log with no failure message matches no
+other. `classify.py signatures DIR` lists each RED's failure signature.
 
 D2's control is the free-running base: the local branch
 `fcpm/detfix-base-freerun` at 331c156c7c (51a967c59b with the old layer's
@@ -458,7 +483,11 @@ and every sample test present at SHA. It updates both replicas, then runs
 `gate-sample.txt` (23 tests) under saturated and then hostile, delivering each
 run as it lands (`{profile}` in DEST and TEXT names the profile). It compares
 the two runs and prints `GATE: PASS` (exit 0) or `GATE: FAIL: <reason>; ...`
-(exit 1); it exits 2 when it cannot run.
+(exit 1); it exits 2, with one line on stderr, when it cannot run (DEST or
+TEXT that does not format, or any error). Besides a comparison that differs
+or cannot be made, an ERROR or LOST row and a plant violation, a FAIL reason
+is a run that exited 1 (it is still delivered) and any load problem a run
+recorded; a missing plant or load record counts too.
 
 The gate is required before merging harness or SITL-HAL changes, and is part of
 the 4.7.3 re-stack's acceptance (design §8.8).

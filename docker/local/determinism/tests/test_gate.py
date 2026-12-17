@@ -35,6 +35,9 @@ A, B = "test.Plane.A", "test.Plane.B"
 DET_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOCAL_API, HOSTILE_API = "http://127.0.0.1:8000/autotest/api/", "http://127.0.0.1:8001/autotest/api/"
 IDENTITY = ("sha256:" + "d" * 64, "b" * 64)
+OMIT = object()      # a run.json key the fake run leaves out
+# the scratch repo's git runs without the developer's global or system config (gpg signing, hooks)
+GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
 
 
 def read(path):
@@ -122,6 +125,7 @@ class GateMainTest(unittest.TestCase):
         self.down, self.listed, self.update_rc = set(), list(SAMPLE), {}
         self.identities = {"ap-build-local": IDENTITY, "ap-build-hostile": IDENTITY}
         self.events, self.violations, self.run_rc, self.hostile_bin = [], [], {}, b"x"
+        self.load_problems, self.raises = {}, {}
         self.out, self.desk = tempfile.mkdtemp(dir=self.tmp), os.path.join(self.tmp, "desk")
 
     def wait_ready(self, api, timeout=120):
@@ -136,15 +140,18 @@ class GateMainTest(unittest.TestCase):
 
     def run_profile(self, profile, commit, ref, out, tests):
         self.events.append(("run", profile, commit, ref, out, list(tests)))
+        if profile in self.raises:
+            raise self.raises[profile]
         rc = self.run_rc.get(profile, 0)
         if rc < 2:
             bin_data = self.hostile_bin if profile == "hostile" else b"x"
             make_run(out, {t: ("SUCCESS", {"00000001.BIN": bin_data}, ID + "\n") for t in tests})
-            if profile == "hostile":
-                meta = json.loads(read(os.path.join(out, "run.json")))
+            meta = json.loads(read(os.path.join(out, "run.json")))
+            meta.update(finished_utc="2026-12-16T00:00:00Z", load_problems=self.load_problems.get(profile, []))
+            if profile == "hostile" and self.violations is not OMIT:
                 meta["plant_violations"] = self.violations
-                with open(os.path.join(out, "run.json"), "w", encoding="utf-8") as f:
-                    json.dump(meta, f)
+            with open(os.path.join(out, "run.json"), "w", encoding="utf-8") as f:
+                json.dump(meta, f)
         return rc
 
     def desktop(self, out, dest, lane):
@@ -225,6 +232,64 @@ class GateMainTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(gate.main(["--commit", SHA, "--ref", "r", "--out", self.out, "--desk", "/d"]), 2)
         self.assertEqual(self.events, [])
+        # minor 1: templates that do not format are refused before anything runs, and an unexpected error is a
+        # one-line exit 2, never a traceback
+        for name, extra in (("stray brace", ["--desk", "/d/g-{profile", "--lane", "x"]),
+                            ("unknown field", ["--desk", "/d/g-{profile}", "--lane", "{nope}"])):
+            with self.subTest(name):
+                self.reset()
+                err = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    self.assertEqual(gate.main(["--commit", SHA, "--ref", "r", "--out", self.out] + extra), 2)
+                self.assertEqual((self.events, len(err.getvalue().splitlines())), ([], 1))
+        with self.subTest("unexpected error"):
+            self.reset()
+            self.raises = {"hostile": KeyError("boom")}
+            rc, out, err = self.gate()
+            self.assertEqual((rc, "GATE:" in out, "Traceback" in err), (2, False, False))
+            self.assertEqual(err.splitlines()[-1], "gate.py: KeyError: 'boom'")
+
+    def test_unloaded(self):
+        # A2 Important 1: a run that exited 1, or that recorded a load problem, fails the gate (and is still
+        # delivered), whatever its rows and the comparison say
+        for profile in ("saturated", "hostile"):
+            with self.subTest(profile, cause="exit 1"):
+                self.reset()
+                self.run_rc = {profile: 1}
+                rc, out, _ = self.gate()
+                self.assertEqual((rc, out.splitlines()[-1]), (1, f"GATE: FAIL: the {profile} run exited 1"))
+                self.assertEqual(self.kinds().count("desktop"), 2)
+            with self.subTest(profile, cause="load problem"):
+                self.reset()
+                problem = "ap-build-local: the stress was not running at the end of the run"
+                self.load_problems = {profile: [problem]}
+                rc, out, _ = self.gate()
+                self.assertEqual((rc, out.splitlines()[-1]), (1, f"GATE: FAIL: load problem in {profile}: {problem}"))
+
+    def test_plant_record(self):
+        # minor 4: a hostile run without a usable plant record fails the gate
+        for name, violations, expected in (("no record", OMIT, "no plant record in run.json"),
+                                           ("not a list", "x", "no plant record in run.json")):
+            with self.subTest(name):
+                self.reset()
+                self.violations = violations
+                rc, out, _ = self.gate()
+                self.assertEqual((rc, out.splitlines()[-1]), (1, f"GATE: FAIL: pymavlink plant executed: {expected}"))
+        with self.subTest("unreadable run.json"):
+            self.reset()
+            original = self.run_profile
+
+            def broken(profile, commit, ref, out, tests):
+                rc = original(profile, commit, ref, out, tests)
+                if profile == "hostile":
+                    with open(os.path.join(out, "run.json"), "w", encoding="utf-8") as f:
+                        f.write("{")
+                return rc
+
+            with mock.patch.object(proof, "run_profile", broken):
+                rc, out, _ = self.gate()
+            self.assertEqual(rc, 1)
+            self.assertIn("pymavlink plant executed: no plant record: ", out.splitlines()[-1])
 
 
 class TestsCommandTest(unittest.TestCase):
@@ -239,10 +304,12 @@ class TestsCommandTest(unittest.TestCase):
         with open(os.path.join(self.repo, "Tools", "autotest", "autotest.py"), "w", encoding="utf-8") as f:
             f.write("# stub\n")
         git = ["git", "-C", self.repo, "-c", "user.name=test", "-c", "user.email=test@example.invalid"]
+        env = {**os.environ, **GIT_ENV}
         for args in (["init", "-q"], ["add", "Tools"], ["commit", "-q", "-m", "stub"]):
-            subprocess.run(git + args, check=True)
-        self.sha = subprocess.run(git + ["rev-parse", "HEAD"], check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
-        patcher = mock.patch.dict(os.environ, {"DETFIX_WORKTREE": self.repo})
+            subprocess.run(git + args, check=True, env=env)
+        self.sha = subprocess.run(git + ["rev-parse", "HEAD"], check=True, stdout=subprocess.PIPE, text=True,
+                                  env=env).stdout.strip()
+        patcher = mock.patch.dict(os.environ, {"DETFIX_WORKTREE": self.repo, **GIT_ENV})
         patcher.start()
         self.addCleanup(patcher.stop)
         self.listing, self.calls = "test.QuadPlane.B\ntest.Plane.C\ntest.Plane.A\n", []

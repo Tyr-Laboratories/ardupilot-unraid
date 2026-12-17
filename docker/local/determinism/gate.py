@@ -15,18 +15,20 @@ gate.py --commit SHA --ref REF --out DIR [--sample FILE] [--desk DEST --lane TEX
     each run as it lands when --desk is given ({profile} in DEST and TEXT
     names the profile; J7, J8); compares the two runs (DIR/compare.txt) and
     prints "GATE: PASS" (exit 0) or "GATE: FAIL: <reason>; ..." (exit 1).
-    Exit 2 when the gate cannot run: a replica down or on another image or
-    manifest, a sample test missing at SHA, a failed update, a run that made
-    no rows, or a usage error.
+    Exit 2, with one line on stderr, when the gate cannot run: a replica down
+    or on another image or manifest, a sample test missing at SHA, a failed
+    update, a run that made no rows, DEST or TEXT not formatting, any other
+    error, or a usage error.
 
 FILE defaults to gate-sample.txt beside this script, one full test name per
 line. The gate fails on any difference compare.py reports (any compare error
-is "cannot compare"), any ERROR or LOST row in either run, and any pymavlink
-plant that ran on the hostile replica.
+is "cannot compare"), a run that exited 1 or recorded a load problem (its
+load was not as its profile says), any ERROR or LOST row in either run, and
+any pymavlink plant that ran on the hostile replica (a missing plant or load
+record counts too).
 '''
 
 import argparse
-import http.client
 import json
 import os
 import sys
@@ -57,14 +59,20 @@ def load_sample(path: str) -> list[str]:
 
 
 def gate_decision(compare_exit: int, sat: dict[str, proof.Row], hostile: dict[str, proof.Row],
-                  violations: list[str]) -> tuple[bool, list[str]]:
-    '''(PASS, reasons): compare.py's exit, every row that is not a verdict of
-    SUCCESS or FAILURE in either run, and every plant violation.'''
+                  violations: list[str], exits: dict[str, int] | None = None,
+                  load_problems: dict[str, list[str]] | None = None) -> tuple[bool, list[str]]:
+    '''(PASS, reasons): compare.py's exit; a run that exited 1 and each load
+    problem a run recorded (A2 Important 1: its load was not as its profile
+    says); every row that is not a verdict of SUCCESS or FAILURE in either
+    run; and every plant violation.'''
     reasons = []
     if compare_exit == 1:
         reasons.append("verdicts or BINs differ")
     elif compare_exit != 0:
         reasons.append("cannot compare: identity mismatch")
+    reasons += [f"the {profile} run exited 1" for profile in PROFILES if (exits or {}).get(profile) == 1]
+    reasons += [f"load problem in {profile}: {problem}" for profile in PROFILES
+                for problem in (load_problems or {}).get(profile, [])]
     for profile, rows in (("saturated", sat), ("hostile", hostile)):
         reasons += [f"{row.state} in {profile}: {test}" for test, row in sorted(rows.items())
                     if row.state not in ("SUCCESS", "FAILURE")]
@@ -134,6 +142,16 @@ def _violations(run):
     return violations if isinstance(violations, list) else ["no plant record in run.json"]
 
 
+def _load_problems(run):
+    '''The load problems a run recorded; a missing record is one.'''
+    try:
+        with open(os.path.join(run, "run.json"), encoding="utf-8") as f:
+            problems = json.load(f).get("load_problems")
+    except (OSError, ValueError, AttributeError) as e:
+        return [f"no load record: {e}"]
+    return problems if isinstance(problems, list) else ["no load record in run.json"]
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="gate.py", description="The permanent determinism gate.")
     p.add_argument("--commit", required=True, help="full 40-hex SHA")
@@ -149,22 +167,26 @@ def main(argv=None):
     try:
         if (args.desk is None) != (args.lane is None):
             raise CannotRun("--desk and --lane go together")
+        for profile in PROFILES if args.desk is not None else ():
+            args.desk.format(profile=profile), args.lane.format(profile=profile)   # minor 1: before anything runs
         if not proof.FULL_SHA.fullmatch(args.commit):
             raise CannotRun(f"--commit needs a full 40-hex SHA: {args.commit}")
         sample = load_sample(args.sample)
         _prepare(args.commit, args.ref, sample)
-        runs = {}
+        runs, exits = {}, {}
         for profile in PROFILES:
             runs[profile] = os.path.join(args.out, profile)
-            rc = run_and_deliver(profile, args.commit, args.ref, runs[profile], sample, args.desk, args.lane,
-                                 run_profile=proof.run_profile, desktop=proof.desktop)
-            if rc not in (0, 1):
-                raise CannotRun(f"the {profile} run exited {rc} and made no rows")
+            exits[profile] = run_and_deliver(profile, args.commit, args.ref, runs[profile], sample, args.desk, args.lane,
+                                             run_profile=proof.run_profile, desktop=proof.desktop)
+            if exits[profile] not in (0, 1):
+                raise CannotRun(f"the {profile} run exited {exits[profile]} and made no rows")
         compare_exit = _compare(runs["saturated"], runs["hostile"], os.path.join(args.out, "compare.txt"))
         ok, reasons = gate_decision(compare_exit, proof.read_verdicts(runs["saturated"]),
-                                    proof.read_verdicts(runs["hostile"]), _violations(runs["hostile"]))
-    except (CannotRun, proof.Refused, RuntimeError, OSError, ValueError, http.client.HTTPException) as e:
-        print(f"gate.py: {e}", file=sys.stderr)
+                                    proof.read_verdicts(runs["hostile"]), _violations(runs["hostile"]), exits=exits,
+                                    load_problems={profile: _load_problems(run) for profile, run in runs.items()})
+    except Exception as e:     # minor 1: the gate cannot run; one line, never a traceback
+        reason = str(e) if isinstance(e, (CannotRun, proof.Refused)) else f"{type(e).__name__}: {e}"
+        print("gate.py: " + " ".join(reason.split()), file=sys.stderr)
         return 2
     print("GATE: PASS" if ok else "GATE: FAIL: " + "; ".join(reasons))
     return 0 if ok else 1
