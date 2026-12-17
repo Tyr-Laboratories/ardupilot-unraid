@@ -5,7 +5,8 @@ Keeps each record's raw payload bytes so two logs can be compared
 bit-for-bit; decodes fields only on demand.
 
 A copy of FC-PM's forensics-tools dfraw.py, with read_log's loop moved
-into parse_bytes and each record's byte offset added to its tuple.
+into parse_bytes, each record's byte offset added to its tuple, and a
+record whose FMT Length is below 3 resynced past like an unknown ID.
 """
 
 import struct
@@ -91,7 +92,7 @@ def parse_bytes(data: bytes, tmax_us=None, slack_us=5_000_000) -> tuple[dict, li
             continue
         mid = data[pos + 2]
         fm = fmts.get(mid)
-        if fm is None:
+        if fm is None or fm.length < 3:    # a Length below 3 would never advance: resync as for an unknown ID
             nxt = data.find(HEAD, pos + 1)
             if nxt < 0:
                 break

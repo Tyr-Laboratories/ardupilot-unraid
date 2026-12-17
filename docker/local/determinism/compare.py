@@ -9,25 +9,32 @@ compare.py [--subset] RUN_A RUN_B
   "SUMMARY tests=<rows> same=<SAME rows> different=<other rows>". --subset
   compares only RUN_B's tests.
 
-First the images: if the runs' run.json "image_id" differ, or either is
-absent, the only row is "*\\tIDENTITY\\timage_id <A> != <B>" (absent: none).
+First the runs. A directory compared with itself (the same realpath) is
+refused. Their run.json "image_id" and "manifest_sha256" must both be present
+and equal (H40); otherwise the only row is "*\\tIDENTITY\\t<key> <A> != <B>",
+one part per failing key, joined by "; " (absent, null or empty: none).
 Then each test, the first kind that applies:
   MISSING   only one run has the test
   IDENTITY  a test.log lacks its AUTOTEST-IDENTITY line or holds two that
             differ, a line says manifest=none, or the runs' binary or
             manifest hashes differ
+  NOBIN     neither run has a dataflash/*.BIN for it: every test logs
+            (LOG_DISARMED=1), so its evidence is missing
   VERDICT   the states differ
   BINSET    the names of the dataflash/*.BIN files differ
-  BIN       a BIN's bytes differ; the detail is its first differing record
+  BIN       a BIN's bytes differ; the detail is its first differing record,
+            or its first differing byte if dfraw cannot decode it
   SAME      none of these
 
-Exit status: 0 if every row is SAME; 2 if any row is IDENTITY (the runs
-cannot be compared), there is no test to compare (one stderr line, no rows),
-a run directory is unreadable, or on a usage error; 1 otherwise (any
-VERDICT, BINSET, BIN or MISSING).
+Exit status: 0 if every row is SAME; 2 if any row is IDENTITY or NOBIN (the
+runs cannot be compared), if RUN_A and RUN_B are the same directory or there
+is no test to compare (one stderr line, no rows), if a run directory is
+unreadable, or on a usage error; 1 otherwise (any VERDICT, BINSET, BIN or
+MISSING).
 
 Run directory layout (H39):
-  DIR/run.json      a JSON object; "image_id" is the ID of the image the tests ran in
+  DIR/run.json      a JSON object; "image_id" is the ID of the image the tests
+                    ran in, "manifest_sha256" the sha256 of its image manifest
   DIR/verdicts.tsv  "test\\tstate\\tbatch\\ttest_id\\twall_s", then one row per
                     test (test.Plane.X), sorted by test
   DIR/tests/<Family>.<Test>/test.log
@@ -47,6 +54,11 @@ import dfraw
 
 IDENTITY_RE = re.compile(r"AUTOTEST-IDENTITY: binary=([0-9a-f]{64}) manifest=([0-9a-f]{64}|none)")
 VERDICTS_HEADER = "test\tstate\tbatch\ttest_id\twall_s"
+RUN_KEYS = ("image_id", "manifest_sha256")
+# What dfraw raises on a FMT it cannot decode: an unknown format character
+# (KeyError), a Length shorter than the format (struct.error), or a corrupt
+# definition of FMT itself (TypeError, AttributeError).
+UNDECODABLE = (KeyError, struct.error, TypeError, AttributeError)
 
 
 @dataclass
@@ -109,24 +121,34 @@ def first_record_diff(a: bytes, b: bytes) -> dict | None:
     payload differ (RECORD; its type is "<A>/<B>" when the types differ),
     else finds where one log ends first (END_A: A ends, END_B: B ends), else
     the first differing byte (BYTES: the records agree, the bytes outside
-    them do not). Offsets are into A, except END_A's, which is into B.'''
+    them do not). Offsets are into A, except END_A's, which is into B.
+    Logs dfraw cannot decode (a malformed FMT) give BYTES too, so their
+    difference is still reported.'''
     if a == b:
         return None
-    fmts_a, records_a, _ = dfraw.parse_bytes(a)
-    fmts_b, records_b, _ = dfraw.parse_bytes(b)
-    for (index, time_a, type_a, payload_a, offset), (_, time_b, type_b, payload_b, _) in zip(records_a, records_b):
-        if type_a != type_b or payload_a != payload_b:
-            return {"kind": "RECORD", "index": index, "offset": offset,
-                    "type": type_a if type_a == type_b else f"{type_a}/{type_b}",
-                    "time_a": time_a, "time_b": time_b,
-                    "fields": _field_diffs(fmts_a[type_a], payload_a, fmts_b[type_b], payload_b)}
+    try:
+        fmts_a, records_a, _ = dfraw.parse_bytes(a)
+        fmts_b, records_b, _ = dfraw.parse_bytes(b)
+        for (index, time_a, type_a, payload_a, offset), (_, time_b, type_b, payload_b, _) in zip(records_a, records_b):
+            if type_a != type_b or payload_a != payload_b:
+                return {"kind": "RECORD", "index": index, "offset": offset,
+                        "type": type_a if type_a == type_b else f"{type_a}/{type_b}",
+                        "time_a": time_a, "time_b": time_b,
+                        "fields": _field_diffs(fmts_a[type_a], payload_a, fmts_b[type_b], payload_b)}
+    except UNDECODABLE:
+        return {"kind": "BYTES", "offset": _first_byte_diff(a, b)}
     n = min(len(records_a), len(records_b))
     if len(records_a) > n:
         return {"kind": "END_B", "index": n, "offset": records_a[n][4]}
     if len(records_b) > n:
         return {"kind": "END_A", "index": n, "offset": records_b[n][4]}
+    return {"kind": "BYTES", "offset": _first_byte_diff(a, b)}
+
+
+def _first_byte_diff(a, b):
+    '''The offset of the first byte where a and b differ, or of the shorter one's end.'''
     common = min(len(a), len(b))
-    return {"kind": "BYTES", "offset": next((k for k in range(common) if a[k] != b[k]), common)}
+    return next((k for k in range(common) if a[k] != b[k]), common)
 
 
 def _bin_detail(name, diff):
@@ -140,14 +162,14 @@ def _bin_detail(name, diff):
     return f"{name} {diff['kind']} record={diff['index']} offset={diff['offset']}"
 
 
-def _image_id(run):
-    '''run.json's "image_id", or None if it is absent.'''
+def _run_identity(run):
+    '''run.json's value for each of RUN_KEYS, None if it is absent, null or empty.'''
     path = os.path.join(run, "run.json")
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
     if not isinstance(data, dict):
         raise ValueError(f"{path}: not a JSON object")
-    return data.get("image_id") or None
+    return [data.get(key) or None for key in RUN_KEYS]
 
 
 def _read_states(run):
@@ -221,9 +243,11 @@ def _compare_test(run_a, run_b, test, states_a, states_b):
     problem = _identity_problem(dir_a, dir_b)
     if problem:
         return "IDENTITY", problem
+    bins_a, bins_b = _bins(dir_a), _bins(dir_b)
+    if not bins_a and not bins_b:
+        return "NOBIN", "no BIN in either run"
     if states_a[test] != states_b[test]:
         return "VERDICT", f"{states_a[test]} != {states_b[test]}"
-    bins_a, bins_b = _bins(dir_a), _bins(dir_b)
     if bins_a != bins_b:
         return "BINSET", f"{','.join(bins_a) or 'none'} != {','.join(bins_b) or 'none'}"
     for name in bins_a:
@@ -236,11 +260,15 @@ def _compare_test(run_a, run_b, test, states_a, states_b):
 
 def compare_runs(run_a: str, run_b: str, subset: bool = False) -> CompareResult:
     '''Compare two run directories; subset compares only run B's tests.
-    Raises ValueError if there is no test to compare: an empty comparison
-    must never pass (RT-161/162).'''
-    image_a, image_b = _image_id(run_a), _image_id(run_b)
-    if image_a is None or image_b is None or image_a != image_b:
-        return CompareResult([("*", "IDENTITY", f"image_id {image_a or 'none'} != {image_b or 'none'}")], 2)
+    Raises ValueError if they are the same directory or there is no test to
+    compare: neither comparison may ever pass (RT-161/162).'''
+    if os.path.realpath(run_a) == os.path.realpath(run_b):
+        raise ValueError(f"cannot compare a run directory with itself: {os.path.realpath(run_a)}")
+    problems = [f"{key} {a or 'none'} != {b or 'none'}"
+                for key, a, b in zip(RUN_KEYS, _run_identity(run_a), _run_identity(run_b))
+                if a is None or b is None or a != b]
+    if problems:
+        return CompareResult([("*", "IDENTITY", "; ".join(problems))], 2)
     states_a, states_b = _read_states(run_a), _read_states(run_b)
     tests = sorted(states_b) if subset else sorted(set(states_a) | set(states_b))
     if not tests:
@@ -248,7 +276,7 @@ def compare_runs(run_a: str, run_b: str, subset: bool = False) -> CompareResult:
                          else f"nothing to compare: no tests in {run_a} or {run_b}")
     rows = [(test, *_compare_test(run_a, run_b, test, states_a, states_b)) for test in tests]
     kinds = {kind for _, kind, _ in rows}
-    exit_code = 2 if "IDENTITY" in kinds else 0 if kinds <= {"SAME"} else 1
+    exit_code = 2 if kinds & {"IDENTITY", "NOBIN"} else 0 if kinds <= {"SAME"} else 1
     return CompareResult(rows, exit_code)
 
 

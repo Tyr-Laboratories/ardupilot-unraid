@@ -1,7 +1,7 @@
 # AP_FLAKE8_CLEAN
 '''
-Unit tests for compare.py (and dfraw.parse_bytes through it), on synthetic
-DataFlash logs and run directories in the run-dir layout (H39).
+Unit tests for compare.py and dfraw.parse_bytes, on synthetic DataFlash logs
+and run directories in the run-dir layout (H39).
 
     python3 -m unittest discover -s docker/local/determinism/tests -t docker/local/determinism -p test_compare.py
 
@@ -12,15 +12,18 @@ import contextlib
 import io
 import json
 import os
+import signal
 import struct
 import tempfile
 import unittest
 
 import compare
+import dfraw
 
 A = [(1000, 1, 1.0), (2000, 2, 1.0), (3000, 3, 1.0)]
 ID = "AUTOTEST-IDENTITY: binary=" + "a" * 64 + " manifest=" + "b" * 64
 IMG = "sha256:" + "d" * 64
+MANIFEST = "b" * 64
 
 
 def make_bin(rows):
@@ -32,12 +35,12 @@ def make_bin(rows):
     return data
 
 
-def make_run(path, tests, image_id=IMG):
+def make_run(path, tests, image_id=IMG, manifest_sha256=MANIFEST):
     '''Write a run directory in the run-dir layout (H39). tests maps each test
     (test.Plane.X) to (state, {bin_name: bytes}, test.log text).'''
     os.makedirs(path, exist_ok=True)
     with open(os.path.join(path, "run.json"), "w", encoding="utf-8") as f:
-        json.dump({"image_id": image_id}, f)
+        json.dump({"image_id": image_id, "manifest_sha256": manifest_sha256}, f)
     with open(os.path.join(path, "verdicts.tsv"), "w", encoding="utf-8") as f:
         f.write("test\tstate\tbatch\ttest_id\twall_s\n")
         for n, test in enumerate(sorted(tests), 1):
@@ -72,12 +75,12 @@ class CompareTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = tmp.name
 
-    def compare_pair(self, b_tests, a_tests=None, image_id=IMG, subset=False):
+    def compare_pair(self, b_tests, a_tests=None, image_id=IMG, subset=False, manifest_sha256=MANIFEST):
         '''Write run A (default base()) and run B to fresh directories and compare them.'''
         root = tempfile.mkdtemp(dir=self.tmp)
         run_a, run_b = os.path.join(root, "a"), os.path.join(root, "b")
         make_run(run_a, base() if a_tests is None else a_tests)
-        make_run(run_b, b_tests, image_id)
+        make_run(run_b, b_tests, image_id, manifest_sha256)
         return compare.compare_runs(run_a, run_b, subset)
 
     def test_equal(self):
@@ -103,6 +106,39 @@ class CompareTest(unittest.TestCase):
         nan = make_bin([(1, 1, 0.0)])[:-4]
         diff = compare.first_record_diff(nan + struct.pack("<I", 0x7fc00000), nan + struct.pack("<I", 0x7fc00001))
         self.assertEqual(diff["fields"], ["B: nan (0000c07f) -> nan (0100c07f)"])
+
+    def test_undecodable(self):
+        # a differing BIN that dfraw cannot decode is still reported, at its first differing byte
+        unknown_char = b"\xa3\x95\x80" + struct.pack("<BB4s16s64s", 201, 19, b"BAD", b"QIX", b"TimeUS,A,B")
+        changed_bin = make_bin(A[:2] + [(3000, 3, 2.0)])
+        # 144: the third byte of record 3's B, 1.0 (0000803f) against 2.0 (00000040)
+        self.assertEqual(compare.first_record_diff(make_bin(A) + unknown_char, changed_bin + unknown_char),
+                         {"kind": "BYTES", "offset": 144})
+        short = make_bin([]) + b"\xa3\x95\x80" + struct.pack("<BB4s16s64s", 201, 10, b"SHT", b"QIf", b"TimeUS,A,B")
+        record = short + b"\xa3\x95\xc9"
+        # 181: the first payload byte of the record whose FMT Length (10) is shorter than its format (QIf)
+        self.assertEqual(compare.first_record_diff(record + bytes(7), record + b"\x01" + bytes(6)),
+                         {"kind": "BYTES", "offset": 181})
+        r = self.compare_pair(changed(bins={"00000001.BIN": changed_bin + unknown_char}),
+                              a_tests=changed(bins={"00000001.BIN": make_bin(A) + unknown_char}))
+        self.assertEqual((r.exit_code, r.rows[0]), (1, ("test.Plane.A", "BIN", "00000001.BIN BYTES offset=144")))
+
+    def test_short_fmt_length(self):
+        # a FMT Length below 3 is resynced past like an unknown ID, so parsing always advances.
+        # A CPU-time timer guards against a hang only (D18): the parse needs microseconds, and
+        # Length 0 used to loop forever, adding a record per pass
+        def hung(signum, frame):
+            raise TimeoutError("dfraw.parse_bytes did not return")
+        previous = signal.signal(signal.SIGPROF, hung)
+        self.addCleanup(signal.signal, signal.SIGPROF, previous)
+        self.addCleanup(signal.setitimer, signal.ITIMER_PROF, 0)
+        tail = b"\xa3\x95\xc9" + struct.pack("<QI", 5, 7) + make_bin(A[1:2])[89:]
+        for length in (2, 0):
+            bad = b"\xa3\x95\x80" + struct.pack("<BB4s16s64s", 201, length, b"BAD", b"QI", b"TimeUS,C")
+            signal.setitimer(signal.ITIMER_PROF, 1.0)
+            _, records, resyncs = dfraw.parse_bytes(make_bin(A[:1]) + bad + tail)
+            signal.setitimer(signal.ITIMER_PROF, 0)
+            self.assertEqual(([r[2] for r in records], resyncs), (["FMT", "TST", "FMT", "TST"], 1), length)
 
     def test_identity(self):
         self.assertEqual(compare.read_identity("x\n" + ID + "\n"), ("a" * 64, "b" * 64))
@@ -148,6 +184,37 @@ class CompareTest(unittest.TestCase):
         r = self.compare_pair(removed)
         self.assertEqual((r.exit_code, r.rows[1]), (1, ("test.Plane.B", "MISSING", "not in B")))
 
+    def test_nobin(self):
+        # the harness makes every test log (LOG_DISARMED=1), so no BIN in either run is lost evidence
+        no_bins = changed(bins={})
+        r = self.compare_pair(no_bins, a_tests=no_bins)
+        self.assertEqual((r.exit_code, r.rows), (2, [("test.Plane.A", "NOBIN", "no BIN in either run"),
+                                                     ("test.Plane.B", "SAME", "")]))
+        r = self.compare_pair(changed(state="FAILURE", bins={}), a_tests=no_bins)
+        self.assertEqual((r.exit_code, r.rows[0]), (2, ("test.Plane.A", "NOBIN", "no BIN in either run")))
+        r = self.compare_pair(changed(bins={}))
+        self.assertEqual((r.exit_code, r.rows[0]), (1, ("test.Plane.A", "BINSET", "00000001.BIN != none")))
+
+    def test_run_manifest(self):
+        # H40: run.json's manifest_sha256 must match as image_id must; absent, null or empty prints none
+        other = "f" * 64
+        r = self.compare_pair(base(), manifest_sha256=other)
+        self.assertEqual((r.exit_code, r.rows), (2, [("*", "IDENTITY", f"manifest_sha256 {MANIFEST} != {other}")]))
+        for value in (None, ""):
+            r = self.compare_pair(base(), manifest_sha256=value)
+            self.assertEqual((r.exit_code, r.rows), (2, [("*", "IDENTITY", f"manifest_sha256 {MANIFEST} != none")]))
+        root = tempfile.mkdtemp(dir=self.tmp)
+        run_a, run_b = os.path.join(root, "a"), os.path.join(root, "b")
+        make_run(run_a, base())
+        make_run(run_b, base())
+        with open(os.path.join(run_b, "run.json"), "w", encoding="utf-8") as f:
+            json.dump({"image_id": IMG}, f)
+        r = compare.compare_runs(run_a, run_b)
+        self.assertEqual((r.exit_code, r.rows), (2, [("*", "IDENTITY", f"manifest_sha256 {MANIFEST} != none")]))
+        r = self.compare_pair(base(), image_id="sha256:" + "e" * 64, manifest_sha256=other)
+        self.assertEqual((r.exit_code, r.rows), (2, [
+            ("*", "IDENTITY", f"image_id {IMG} != sha256:{'e' * 64}; manifest_sha256 {MANIFEST} != {other}")]))
+
     def test_cli(self):
         runs = {name: os.path.join(self.tmp, name) for name in ("a", "b", "image", "removed")}
         removed = base()
@@ -178,17 +245,32 @@ class CompareTest(unittest.TestCase):
 
     def test_empty(self):
         # a comparison of no tests never passes (RT-161/162): exit 2, one stderr line, no SUMMARY
-        run_a, empty = os.path.join(self.tmp, "a"), os.path.join(self.tmp, "empty")
+        run_a, empty, empty_b = (os.path.join(self.tmp, name) for name in ("a", "empty", "empty_b"))
         make_run(run_a, base())
         make_run(empty, {})
-        for argv in ([empty, empty], ["--subset", run_a, empty]):
+        make_run(empty_b, {})
+        for argv in ([empty, empty_b], ["--subset", run_a, empty]):
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                 rc = compare.main(argv)
             self.assertEqual((rc, out.getvalue()), (2, ""), argv)
             self.assertRegex(err.getvalue(), r"\Acompare\.py: nothing to compare: [^\n]*\n\Z")
         with self.assertRaises(ValueError):
-            compare.compare_runs(empty, empty)
+            compare.compare_runs(empty, empty_b)
+
+    def test_same_run(self):
+        # a run directory compared with itself proves nothing: exit 2, one stderr line, no SUMMARY
+        run, link = os.path.join(self.tmp, "a"), os.path.join(self.tmp, "link")
+        make_run(run, base())
+        os.symlink(run, link)
+        for argv in ([run, run], ["--subset", run, link]):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = compare.main(argv)
+            self.assertEqual((rc, out.getvalue()), (2, ""), argv)
+            self.assertRegex(err.getvalue(), r"\Acompare\.py: [^\n]* itself: [^\n]*\n\Z")
+        with self.assertRaises(ValueError):
+            compare.compare_runs(run, link)
 
 
 if __name__ == "__main__":
