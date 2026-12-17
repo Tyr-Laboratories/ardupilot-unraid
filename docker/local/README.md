@@ -20,7 +20,7 @@ docker logs -f ap-build-local        # first start seeds the repo (offline)
 | Fork access | `tyr-laboratories` over SSH with the server's deploy key | `tyr-laboratories` = the local checkout, mounted read-only at `/host/extpos` |
 | Repo seed | clone of upstream from GitHub | offline clone of the local checkout; `origin` still = upstream ArduPilot |
 | Submodules | GitHub | the local checkout's module stores first, GitHub for the rest |
-| SITL slots | `MAX_SITL_INSTANCES=250` | `MAX_SITL_INSTANCES=16` (override in the environment) |
+| SITL slots | `MAX_SITL_INSTANCES=250` | `MAX_SITL_INSTANCES=19` (override in the environment): 16 usable, as `BANNED_SITL_SLOTS` in `docker/autotest/app.py` bans slots 0, 8 and 9 |
 | Board ID | container hostname | fixed `/etc/machine-id` |
 
 RT-150: the image maps the two submodule URLs that old fork commits still point

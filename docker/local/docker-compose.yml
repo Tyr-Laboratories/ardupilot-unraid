@@ -20,7 +20,7 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     environment:
-      MAX_SITL_INSTANCES: ${MAX_SITL_INSTANCES:-16}
+      MAX_SITL_INSTANCES: ${MAX_SITL_INSTANCES:-19}
     volumes:
       - autotest-workdir:/data/autotest-workdir:rw
       - autotest-results:/data/autotest-results:rw
