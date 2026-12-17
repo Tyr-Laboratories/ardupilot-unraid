@@ -52,8 +52,8 @@ print("SEEN " + json.dumps({"configured": configured, "cwd": os.getcwd(), "uid":
 sys.exit(0 if configured else 1)
 '''
 # Two tests from one template at once: each writes its name into the build
-# directory through the template's recorded path, waits until both have, then
-# prints the names it sees there.
+# directory through the template's recorded path, waits (at most TIMEOUT s)
+# until both have, then prints whether they met there and the names it sees.
 SHARED_AUTOTEST = '''\
 import json
 import os
@@ -64,10 +64,11 @@ me = os.path.basename(os.getcwd())
 with open(os.path.join(top_dir, "build", me), "w") as f:
     f.write(me)
 open(os.path.join(%(barrier)r, me), "w").close()
-deadline = time.monotonic() + 30
+deadline = time.monotonic() + %(timeout)r
 while len(os.listdir(%(barrier)r)) < 2 and time.monotonic() < deadline:
     time.sleep(0.05)
-print("SEEN " + json.dumps(sorted(os.listdir(os.path.join(top_dir, "build")))))
+met = len(os.listdir(%(barrier)r)) == 2
+print("SEEN " + json.dumps({"met": met, "names": sorted(os.listdir(os.path.join(top_dir, "build")))}))
 '''
 
 # Stands in for Tools/autotest/autotest.py: starts a SITL stand-in in its own
@@ -411,26 +412,41 @@ class TestRunner(unittest.TestCase):
                 self.assertEqual((wt / "build" / "Replay").read_text(), "plane-1")
                 self.assertEqual(self.snapshot(template), before)
 
-    def test_concurrent_copies_isolated(self):
-        '''two tests from one template at once, each writing through the
-        template's recorded path: each sees only its own write, in its own
-        copy, and the template stays as it was'''
+    def shared_template_tests(self, timeout, *runs):
+        '''SHARED_AUTOTEST as plane-1 and plane-2 from one template, run as
+        runs groups them (together, or one after the other); returns the temp
+        dir and the template's snapshot from before'''
         tmp = self.tmpdir()
         (tmp / "barrier").mkdir()
-        template = self.make_template(tmp, SHARED_AUTOTEST % {"barrier": str(tmp / "barrier")})
+        template = self.make_template(tmp, SHARED_AUTOTEST % {"barrier": str(tmp / "barrier"), "timeout": timeout})
         before = self.snapshot(template)
         self.stub_service(tmp, template, self.copier(tmp, "overlay"))
         for test_id in ("plane-1", "plane-2"):
             self.record(test_id)
-        self.run_tests("plane-1", "plane-2")
+        for test_ids in runs:
+            self.run_tests(*test_ids)
+        return tmp, template, before
+
+    def test_concurrent_copies_isolated(self):
+        '''two tests from one template at once, each writing through the
+        template's recorded path: they did run at once (R4), each sees only its
+        own write, in its own copy, and the template stays as it was'''
+        tmp, template, before = self.shared_template_tests(30, ("plane-1", "plane-2"))
         for test_id in ("plane-1", "plane-2"):
             with self.subTest(test=test_id):
                 test = app.tests[test_id]
                 self.assert_overlay(tmp / "worktrees" / test_id)
-                self.assertEqual(self.seen(test), [test_id])
+                self.assertEqual(self.seen(test), {"met": True, "names": [test_id]})
                 self.assertEqual(test["state"], "SUCCESS")
                 self.assertEqual(os.listdir(tmp / "worktrees" / test_id / "build"), [test_id])
         self.assertEqual(self.snapshot(template), before)
+
+    def test_concurrent_check_sees_no_overlap(self):
+        '''the same two tests one after the other: the first reports that they
+        never met, so test_concurrent_copies_isolated cannot pass without an
+        overlap (R4)'''
+        self.shared_template_tests(1, ("plane-1",), ("plane-2",))
+        self.assertEqual(self.seen(app.tests["plane-1"]), {"met": False, "names": ["plane-1"]})
 
     def test_namespace_failure_names_step(self):
         '''a step of the test's namespace fails: the test never starts, is an
