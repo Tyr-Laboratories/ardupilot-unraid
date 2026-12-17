@@ -620,11 +620,13 @@ class TestRunner(unittest.TestCase):
         templates = {"bld-1111111111111111-plane": "SUBMODULE_UPDATE = True\n",
                      "bld-2222222222222222-plane": "SUBMODULE_UPDATE = False\n",
                      "bld-3333333333333333-plane": None}
+        self.set_app("CLEAN_HOME", tmp / "clean-home")
         for name, cache in templates.items():
             c4che = tmp / "build_templates" / name / "build" / "c4che"
             c4che.mkdir(parents=True)
             if cache is not None:
                 (c4che / "sitl_cache.py").write_text(f"BOARD = 'sitl'\n{cache}")
+            self.write_lock(tmp / "build_templates" / name, dict(CLEAN_ENV, HOME=str(tmp / "clean-home")))
         for name, value in (("WORKTREES_DIR", tmp / "worktrees"), ("RESULTS_DIR", tmp / "results"),
                             ("BUILD_TEMPLATES_DIR", tmp / "build_templates"), ("ARDUPILOT_DIR", tmp / "no-repo"),
                             ("tests", {}), ("build_cache", {}), ("template_cache", {})):
@@ -674,6 +676,40 @@ class TestRunner(unittest.TestCase):
                               f"{template}: {why}\n", test["log"])
                 self.assertFalse((wt / "ran").exists())
                 self.assertEqual(app.sitl_instance_pool.qsize(), slots)
+
+    @staticmethod
+    def write_lock(template, environ):
+        '''the lock file waf leaves at a build template's top, recording
+        environ as the environment its configure ran in'''
+        (template / LOCK).write_text(f"environ = {environ!r}\nhash = 0\n")
+
+    def test_startup_drops_templates_configured_elsewhere(self):
+        '''the service drops the build templates whose configure did not run
+        in the clean environment, as waf recorded it, and any it cannot tell,
+        when it starts: their builds may have run code from the service
+        user's home (WP8 hostile fix)'''
+        tmp = self.tmpdir()
+        for name in ("worktrees", "results"):
+            (tmp / name).mkdir()
+        self.set_app("CLEAN_HOME", tmp / "clean-home")
+        clean = dict(CLEAN_ENV, HOME=str(tmp / "clean-home"))
+        service = dict(clean, HOME="/home/ardupilot", PYTHONPATH="/data/shared-ardupilot/Tools/autotest")
+        templates = {"bld-1111111111111111-plane": clean, "bld-2222222222222222-plane": service,
+                     "bld-3333333333333333-plane": dict(clean, MAVLINK_DIALECT="common"),
+                     "bld-4444444444444444-plane": None}
+        for name, environ in templates.items():
+            c4che = tmp / "build_templates" / name / "build" / "c4che"
+            c4che.mkdir(parents=True)
+            (c4che / "sitl_cache.py").write_text("BOARD = 'sitl'\nSUBMODULE_UPDATE = False\n")
+            if environ is not None:
+                self.write_lock(tmp / "build_templates" / name, environ)
+        for name, value in (("WORKTREES_DIR", tmp / "worktrees"), ("RESULTS_DIR", tmp / "results"),
+                            ("BUILD_TEMPLATES_DIR", tmp / "build_templates"), ("ARDUPILOT_DIR", tmp / "no-repo"),
+                            ("tests", {}), ("build_cache", {}), ("template_cache", {})):
+            self.set_app(name, value)
+        asyncio.run(app.startup())
+        self.assertEqual(sorted(app.build_cache), ["1111111111111111"])
+        self.assertEqual(os.listdir(tmp / "build_templates"), ["bld-1111111111111111-plane"])
 
     def service_environment(self, tmp):
         '''the service's environment as on the hostile replica: its user's

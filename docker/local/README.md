@@ -36,7 +36,9 @@ an empty directory that only the service can write (mode 0500), with
 no file in the service user's home, such as a `~/.pymavlink/mavextra.py`
 (which pymavlink loads), and no user site-packages reach a build. Git there
 reads the RT-150 mappings from the image's `/etc/ardupilot/gitconfig`, which
-the service user's global config includes too.
+the service user's global config includes too. When the service starts, it
+drops each build template whose configure ran in another environment (waf's
+lock file records it); the template is rebuilt when next used.
 
 Each test runs in a private user and mount namespace in which its copy is also
 mounted at its build template's path (`_copy_at_template` in

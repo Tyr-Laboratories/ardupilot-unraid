@@ -2,6 +2,7 @@
 Autotest service — runs ArduPilot SITL tests and exposes results via API.
 Supports concurrent tests using git worktrees for isolation.
 """
+import ast
 import asyncio
 import ctypes
 import fcntl
@@ -119,6 +120,9 @@ MAX_CACHED_TEMPLATES = 10
 build_cache: dict[str, dict] = {}
 BUILD_TEMPLATES_DIR = WORKDIR / "build_templates"
 MAX_CACHED_BUILDS = 10
+# waf's lock file at a build template's top, which records the environment the
+# template's configure ran in
+WAF_LOCK = ".lock-waf_linux_build"
 
 # WP8 hostile fix: the HOME of the processes that run the repository's code
 # for the service (_clean_env), and their git config, a file of the image that
@@ -207,12 +211,16 @@ async def startup():
                 logger.info(f"Cleaned up test copy: {item.name}")
 
     # 3. Reload build templates from disk into cache, but drop those
-    # configured with submodule updates (R3), which are rebuilt when used
+    # configured with submodule updates (R3), or not in the clean environment
+    # (WP8 hostile fix), which are rebuilt when used
     if BUILD_TEMPLATES_DIR.exists():
         for item in BUILD_TEMPLATES_DIR.iterdir():
             if item.is_dir() and item.name.startswith("bld-") and not _submodule_updates_off(item):
                 shutil.rmtree(item, ignore_errors=True)
                 logger.info(f"Dropped build template {item.name}: not configured with --no-submodule-update")
+            elif item.is_dir() and item.name.startswith("bld-") and not _configured_clean(item):
+                shutil.rmtree(item, ignore_errors=True)
+                logger.info(f"Dropped build template {item.name}: not configured in the clean environment")
             elif item.is_dir() and item.name.startswith("bld-"):
                 # Dir name: bld-<16char_key>-<vehicle>
                 # Extract key: everything between first and last hyphen-segment
@@ -944,6 +952,20 @@ def _submodule_updates_off(template: Path) -> bool:
     except OSError:
         return False
     return re.search(r"^SUBMODULE_UPDATE = False$", cache, re.M) is not None
+
+
+def _configured_clean(template: Path) -> bool:
+    """Whether the build template's configure ran in _clean_env() (waf's lock
+    file records its environment); False when it cannot tell."""
+    try:
+        lock = (template / WAF_LOCK).read_text(encoding="utf-8")
+    except OSError:
+        return False
+    found = re.search(r"^environ = (.*)$", lock, re.M)
+    try:
+        return found is not None and ast.literal_eval(found.group(1)) == _clean_env()
+    except (ValueError, SyntaxError):
+        return False
 
 
 def build_cache_key(commit: str, vehicle: str,
