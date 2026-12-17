@@ -23,7 +23,7 @@ Classes, the first that applies:
                     not SAME, or it has none: no rerun, not rerun, another
                     image, or compare failed (D3 fails closed)
   INFRA             ERROR (or LOST) in --det, or its log shows a known
-                    defect of the replica itself (REPLICA_DEFECTS)
+                    defect of the replica's own environment (REPLICA_DEFECTS)
   INTENTIONAL       a standing intentional failure (RT-109)
   LAYER-DEFECT      a control run passes it: it passes free-running at the base
   UNEXPLAINED       fewer than 2 control results
@@ -32,8 +32,6 @@ Classes, the first that applies:
   then, for a test in the stock universe:
   UNEXPLAINED       fewer than 2 stock results
   FORK-BEHAVIOR     a stock run passes it
-  ENV               an ENV rule matches its log and every stock result fails
-                    with its normalized signature
   STOCK-ALSO-FAILS  every stock result fails with its normalized signature
   UNEXPLAINED       stock fails differently
   and otherwise:
@@ -42,7 +40,8 @@ Only SUCCESS and FAILURE rows count as control or stock results (V23); an
 ERROR, a LOST row or no row is none. A normalized signature has every number
 replaced by #; a log with no failure message ("no log", "no FAILED line")
 has no signature, so it matches nothing. D2 fails on any LAYER-DEFECT; D3 on
-any DET-UNSTABLE, INFRA or UNEXPLAINED.
+any DET-UNSTABLE, INFRA or UNEXPLAINED. There is no ENV class: a RED caused by
+the replica's environment is a defect to fix, never a label (RT-161/162).
 
 Built on FC-PM's rebase-4.7.3-tools/classify.py (INTENTIONAL, KNOWN, RULES
 without the old layer's stall rules, FAIL_RE, STEP_RE, signature).
@@ -75,19 +74,22 @@ KNOWN = {
 RULES = [
     ("FORK-DEFECT", "undocumented fork log message ASPB",
      r"Undocumented message: ASPB"),
-    ("ENV", "server's installed pymavlink rejects the mavlink XML; mavgen never returns",
-     r"Element 'superseded': This element is not expected"),
-    ("ENV", "terrain never finishes loading on this server (stock fails identically)",
-     r"Terrain pending="),
 ]
 
-# (label, regex searched in the RED's log): failures of the replica itself.
-# A RED caused by the replica's environment is a defect to fix, never a label
-# (RT-161/162), so such a RED is INFRA, which fails D3, whatever the control
-# and stock runs show: a regressed replica fails the stock runs the same way.
+# (label, regex searched in the RED's log): failures of the replica's own
+# environment, which is the only place verdicts come from (RT-166): its test
+# copies, the pymavlink its image pins, its terrain data. A RED caused by the
+# replica's environment is a defect to fix, never a label (RT-161/162), so
+# such a RED is INFRA, which fails D3, whatever the control and stock runs
+# show: stock runs on the same replica fail the same way. There is no ENV
+# class.
 REPLICA_DEFECTS = [
     ("the replica refused waf in the test's copy (fixed by WP8a)",
      r"The project was not configured"),
+    ("server's installed pymavlink rejects the mavlink XML; mavgen never returns",
+     r"Element 'superseded': This element is not expected"),
+    ("terrain never finishes loading on this server (stock fails identically)",
+     r"Terrain pending="),
 ]
 
 CTRL = "331c156c7c5a26aa52507e91ec34b019ac169999"     # the control runs' commit (I5)
@@ -218,9 +220,6 @@ def _class(test, state, log, sig, repeat, no_repeat, ctrl, stock, in_universe):
     if any(s == "SUCCESS" for s, _ in results):
         return "FORK-BEHAVIOR", f"stock passes it (stock {stock_states})"
     if all(_same(c, sig) for _, c in results):
-        label = _rule(log, "ENV")
-        if label:
-            return "ENV", label
         return "STOCK-ALSO-FAILS", "stock fails with the same normalized signature"
     return "UNEXPLAINED", "stock fails differently"
 

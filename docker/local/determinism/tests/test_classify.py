@@ -83,8 +83,9 @@ class ClassifyTest(unittest.TestCase):
             ("known", {"test": "test.Plane.ExtPosIntermittentData"}, "TEST-DEFECT"),
             ("ASPB", {"det": ("FAILURE", F + "\nUndocumented message: ASPB"), "stock": [("SUCCESS", ""), ("SUCCESS", "")],
                       "universe": True}, "FORK-DEFECT"),
+            # the replica's terrain data is ours to fix (RT-161/162): never ENV
             ("terrain", {"det": ("FAILURE", "Terrain pending=12\n" + F),
-                         "stock": [("FAILURE", "Terrain pending=3\n" + F12)] * 2, "universe": True}, "ENV"),
+                         "stock": [("FAILURE", "Terrain pending=3\n" + F12)] * 2, "universe": True}, "INFRA"),
             ("one control run missing", {"ctrl": [("FAILURE", F), None]}, "UNEXPLAINED"),
             # NOBIN ruling (Task 31): no BIN in either run is no evidence that the RED repeats
             ("no BIN in either run", {"bins": {}}, "DET-UNSTABLE"),
@@ -107,18 +108,22 @@ class ClassifyTest(unittest.TestCase):
                 self.assertEqual(self.classify_one(**kwargs).cls, cls)
 
     def test_replica_defect_fails_d3(self):
-        # C4 (RT-161/162): a RED whose log shows the replica refusing waf in the test's copy (fixed by WP8a) is
-        # INFRA, which fails D3, never ENV or STOCK-ALSO-FAILS: not even when every stock run fails the same way,
-        # as they would on a replica that regressed
-        refused = 'The project was not configured: run "waf configure" first!\n' + F
-        for name, kwargs in (("stock fails the same way", {"stock": [("FAILURE", refused)] * 2, "universe": True}),
-                             ("stock passes", {"stock": [("SUCCESS", "")] * 2, "universe": True}),
-                             ("a control run passes", {"ctrl": [("SUCCESS", ""), ("FAILURE", refused)]}),
-                             ("not a stock test", {})):
-            with self.subTest(name):
-                r = self.classify_one(det=("FAILURE", refused), **kwargs)
-                self.assertEqual(r.cls, "INFRA")
-                self.assertEqual(classify.d2_d3([r]), (True, False))
+        # C4 and the ENV ruling (RT-161/162): a RED whose log shows a defect of the replica's own environment (the
+        # waf refusal WP8a fixed, the image's pinned pymavlink rejecting the mavlink XML, terrain that never
+        # finishes loading) is INFRA, which fails D3, never ENV or STOCK-ALSO-FAILS: not even when every stock run
+        # fails the same way, as stock runs on the same replica would
+        for defect, line in (("waf refusal", 'The project was not configured: run "waf configure" first!'),
+                             ("pymavlink XML", "Element 'superseded': This element is not expected"),
+                             ("terrain", "Terrain pending=12")):
+            red = line + "\n" + F
+            for name, kwargs in (("stock fails the same way", {"stock": [("FAILURE", red)] * 2, "universe": True}),
+                                 ("stock passes", {"stock": [("SUCCESS", "")] * 2, "universe": True}),
+                                 ("a control run passes", {"ctrl": [("SUCCESS", ""), ("FAILURE", red)]}),
+                                 ("not a stock test", {})):
+                with self.subTest(defect=defect, case=name):
+                    r = self.classify_one(det=("FAILURE", red), **kwargs)
+                    self.assertEqual(r.cls, "INFRA")
+                    self.assertEqual(classify.d2_d3([r]), (True, False))
 
     def test_no_log(self):
         # C1: stock runs without a test.log reach the "no log" placeholder on that side, a det failure message

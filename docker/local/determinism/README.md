@@ -469,10 +469,15 @@ difference is fixed at its source, never filtered out of the comparison.
 `classify.py run --det DIR [--det-rerun DIR] --control DIR DIR --stock DIR [DIR ...] --stock-universe FILE --out TSV`
 classifies each RED of `--det`. The first class that applies wins:
 DET-UNSTABLE, INFRA, INTENTIONAL, LAYER-DEFECT, UNEXPLAINED, TEST-DEFECT,
-FORK-DEFECT; then, for a stock test, UNEXPLAINED, FORK-BEHAVIOR, ENV,
+FORK-DEFECT; then, for a stock test, UNEXPLAINED, FORK-BEHAVIOR,
 STOCK-ALSO-FAILS or UNEXPLAINED; otherwise FORK-ONLY-FAILS. The script's
 docstring defines each. D2 fails on any LAYER-DEFECT; D3 on any DET-UNSTABLE,
-INFRA or UNEXPLAINED. It exits 0 only when both pass, 1 when either fails, and
+INFRA or UNEXPLAINED. There is no ENV class: the replica is where verdicts come
+from (RT-166), so a RED caused by its environment is a defect to fix, never a
+label (RT-161/162). A RED whose log shows a known defect of that environment
+(`REPLICA_DEFECTS`: waf refused in a test's copy, the image's pymavlink
+rejecting the mavlink XML, terrain that never finishes loading) is INFRA,
+whatever the control and stock runs show, so D3 fails until it is fixed. It exits 0 only when both pass, 1 when either fails, and
 2 when it cannot classify: an unreadable run or a `--det` with no rows, a stock
 universe that is empty or holds a name that is not a full Plane or QuadPlane
 test, a directory given twice, a control run not at 331c156c7c or a stock run
