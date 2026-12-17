@@ -33,6 +33,8 @@ API = "http://127.0.0.1:8000/autotest/api/"
 A, B, C, D, E = "test.Plane.A", "test.QuadPlane.B", "test.Plane.C", "test.Plane.D", "test.Plane.E"
 WARM = "test.Plane.GetCapabilities"
 GOOD = ("SUCCESS", ID + "\n", {"00000001.BIN": b"g"})
+# the warm-up's log reports the replica's SITL pool, as the service writes it
+WARM_GOOD = ("SUCCESS", ID + "\n=== Waiting for SITL instance (16/16 free) ===\n", {"00000001.BIN": b"g"})
 BUILD_ERROR = "x\nBuild error: Build failed: Command timed out\n"
 HOSTILE = "ap-build-hostile"
 SMOKE = ["test.Plane.GetCapabilities", "test.Plane.ThrottleFailsafe", "test.Plane.ExtWindNaNFuzz", "test.Plane.ScriptStats",
@@ -49,6 +51,33 @@ def write(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "wb") as f:
         f.write(data)
+
+
+def set_meta(run, **values):
+    '''Change keys of run/run.json.'''
+    with open(os.path.join(run, "run.json"), encoding="utf-8") as f:
+        meta = json.load(f)
+    meta.update(values)
+    with open(os.path.join(run, "run.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f)
+
+
+def meta_of(run):
+    return json.loads(read(os.path.join(run, "run.json")))
+
+
+class FakeAwake:
+    '''caffeinate's Popen, recording how it is stopped.'''
+
+    def __init__(self):
+        self.calls = []
+
+    def terminate(self):
+        self.calls.append("terminate")
+
+    def wait(self, timeout=None):
+        self.calls.append("wait")
+        return 0
 
 
 class FakeHost:
@@ -68,14 +97,20 @@ class FakeHost:
         self.results = dict(results)
         self.calls, self.envs, self.batches = [], [], {}
         self.nano, self.cpu_max, self.aslr = "0", "max 100000", "2\n"
-        self.stress = False
+        self.stress, self.nproc = False, 8
         self.start_stress = True         # docker exec -d really starts the stress
+        self.kill_stress_on = set()      # the stress dies while these tests run
+        self.crash_on = set()            # replica.py fetch of these tests raises
+        self.update_rc, self.quota_applies = 0, True
         self.recreate_restores = True    # docker compose up --force-recreate drops the quota
         self.images = {"ap-build-local": IMG, HOSTILE: IMG}
         self.manifests = {"ap-build-local": MANIFEST, HOSTILE: MANIFEST}
         self.latest = (IMG, MANIFEST)    # ap-build-local:latest's ID and manifest sha256
         self.markers, self.plants, self.markers_readable = {}, {}, True
         self.templates, self.othercpu = set(), {}
+
+    def clear(self):
+        del self.calls[:], self.envs[:]
 
     def __call__(self, argv, **kwargs):
         self.calls.append(list(argv))
@@ -95,10 +130,14 @@ class FakeHost:
             self.batches[batch] = test
             if container == HOSTILE and test in self.plants:
                 self.markers.setdefault(HOSTILE, []).append(self.plants[test])
+            if test in self.kill_stress_on:
+                self.stress = False
             state = self.results[test][0]
             return self.done(0 if state == "SUCCESS" else 1, f"{test}\t{state}\n")
         assert cmd[0] == "fetch" and cmd[2] == "--dest", cmd
         dest, test = cmd[3], self.batches[cmd[1]]
+        if test in self.crash_on:
+            raise OSError(f"fetch of {test} failed")
         state, log, bins = self.results[test]
         os.makedirs(dest, exist_ok=True)
         if log is not None:
@@ -128,8 +167,11 @@ class FakeHost:
             return self.run_one(cmd)
         if cmd[0] == "update":
             cpus = int(cmd[2])
-            self.nano, self.cpu_max = str(cpus * 1000000000), f"{cpus * 100000} 100000"
-            return self.done()
+            if self.update_rc == 0:
+                self.nano = str(cpus * 1000000000)
+                if self.quota_applies:
+                    self.cpu_max = f"{cpus * 100000} 100000"
+            return self.done(self.update_rc)
         assert cmd[0] == "exec", cmd
         if cmd[1] == "-d":
             assert cmd[3:5] == ["sh", "-c"] and "detfix-stress" in cmd[5], cmd
@@ -138,6 +180,10 @@ class FakeHost:
         container, args = cmd[1], cmd[2:]
         if args == ["pgrep", "-f", "detfix-stress"]:
             return self.done(0 if self.stress else 1)
+        if args == ["pgrep", "-c", "-f", "done detfix-stress"]:
+            return self.done(0 if self.stress else 1, f"{self.nproc if self.stress else 0}\n")
+        if args == ["nproc"]:
+            return self.done(0, f"{self.nproc}\n")
         if args == ["pkill", "-f", "detfix-stress"]:
             rc, self.stress = (0 if self.stress else 1), False
             return self.done(rc)
@@ -263,6 +309,29 @@ class ProofTest(unittest.TestCase):
             proof.run_window([f"test.Plane.T{n}" for n in range(10)], 1, run_one)
         self.assertEqual(started, ["test.Plane.T0"])
 
+    def test_window_stop(self):
+        # A1 Important 3: once a test fails no test starts. T0 is still running when T1 fails, and it
+        # finishes only once the window has stopped; T2..T9 never start, at any thread switch interval
+        tests = [f"test.Plane.T{n}" for n in range(10)]
+        interval = sys.getswitchinterval()
+        self.addCleanup(sys.setswitchinterval, interval)
+        for switch in (1e-6, interval, 0.05):
+            sys.setswitchinterval(switch)
+            stop, started, lock = threading.Event(), [], threading.Lock()
+
+            def run_one(test):
+                with lock:
+                    started.append(test)
+                if test == tests[0]:
+                    if not stop.wait(120):      # a hang guard only (D18)
+                        raise AssertionError("the window never stopped")
+                    return proof.Row(test, "SUCCESS", "b", "t", 0.0)
+                raise RuntimeError("boom " + test)
+
+            with self.assertRaisesRegex(RuntimeError, "boom test.Plane.T1"):
+                proof.run_window(tests, 2, run_one, stop=stop)
+            self.assertEqual(sorted(started), tests[:2], switch)
+
     def test_verdicts_roundtrip(self):
         run = os.path.join(self.tmp, "run")
         os.makedirs(run)
@@ -306,6 +375,17 @@ class ProofTest(unittest.TestCase):
         # H4; thin, since test_replica's test_desktop pins the export rules
         run, desk = os.path.join(self.tmp, "run"), os.path.join(self.tmp, "desk")
         make_run(run, {A: ("SUCCESS", {"00000001.BIN": b"x"}, ID + "\n"), "test.Plane.B": ("FAILURE", {}, ID + "\n")})
+        # A1 Important 1 and minor c: a run that has not finished (no finished_utc), or whose run.json
+        # cannot be read, is refused: exit 2, one line, nothing written
+        for name, setup in (("unfinished", lambda: None), ("unreadable", lambda: write(os.path.join(run, "run.json"), b"{"))):
+            setup()
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                self.assertEqual(proof.main(["desktop", run, os.path.join(desk, "lane0"), "--lane", "smoke"]), 2, name)
+            self.assertEqual(len(err.getvalue().splitlines()), 1, name)
+            self.assertFalse(os.path.exists(desk), name)
+        make_run(run, {A: ("SUCCESS", {"00000001.BIN": b"x"}, ID + "\n"), "test.Plane.B": ("FAILURE", {}, ID + "\n")})
+        set_meta(run, finished_utc="2026-12-16T00:00:00Z")
         self.assertEqual(proof.desktop(run, os.path.join(desk, "lane1"), "smoke"), (1, 1))
         self.assertTrue(os.path.isfile(os.path.join(desk, "lane1", "GREEN", "Plane.A.BIN")))
         self.assertTrue(os.path.isfile(os.path.join(desk, "lane1", "RED", "Plane.B.txt")))
@@ -328,6 +408,12 @@ class ProofTest(unittest.TestCase):
         self.assertIn("## lane2", read(readme))
         self.assertIn("warm-up SUCCESS (build only, not a result row)", read(readme))
         self.assertEqual(proof.desktop(run, os.path.join(desk, "lane3"), "smoke"), (1, 1))
+        self.assertNotIn("load problems", read(readme))
+        # A1 Important 2: a run's recorded load problems go into its lane
+        set_meta(run, load_problems=["ap-build-local: the stress was not running at the end of the run (pkill exit 1)"])
+        proof.desktop(run, os.path.join(desk, "lane4"), "smoke")
+        self.assertIn("load problems: ap-build-local: the stress was not running at the end of the run (pkill exit 1)",
+                      read(readme).split("## lane4", 1)[1])
 
 
 class RunTest(unittest.TestCase):
@@ -347,7 +433,7 @@ class RunTest(unittest.TestCase):
                         mock.patch.object(proof, "_stamp", lambda: next(stamps))):
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.host = FakeHost({WARM: GOOD})
+        self.host = FakeHost({WARM: WARM_GOOD})
         patcher = mock.patch.object(proof, "_run", self.host)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -392,7 +478,8 @@ class RunTest(unittest.TestCase):
         meta = json.loads(read(os.path.join(out, "run.json")))
         self.assertEqual(sorted(meta), sorted(["label", "profile", "commit", "ref", "api", "container", "image_id",
                                                "manifest_sha256", "aslr", "warmup", "concurrency", "stress", "cpus",
-                                               "started_utc", "finished_utc", "tests"]))
+                                               "load_problems", "started_utc", "finished_utc", "tests"]))
+        self.assertEqual(meta["load_problems"], [])
         self.assertEqual({k: meta[k] for k in ("label", "profile", "commit", "ref", "container", "aslr", "warmup",
                                                "concurrency", "stress", "cpus", "tests")},
                          {"label": "quiet-51a967c59b", "profile": "quiet", "commit": SHA, "ref": "fcpm/x",
@@ -420,7 +507,7 @@ class RunTest(unittest.TestCase):
         }
         for name, setup in cases.items():
             with self.subTest(name):
-                self.host.reset({WARM: GOOD, A: GOOD})
+                self.host.reset({WARM: WARM_GOOD, A: GOOD})
                 self.api.status_default = {"running_count": 0, "repo_exists": True}
                 setup(self.host, self.api)
                 out = self.out(name)
@@ -436,7 +523,7 @@ class RunTest(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(out, "run.json")))
         self.assertIn("docker restart ap-build-local", self.err.getvalue())
         # the same command can then run the same --out
-        self.host.results[WARM] = GOOD
+        self.host.results[WARM] = WARM_GOOD
         self.assertEqual(self.run_profile("quiet", out, [A]), 0)
         # bad arguments, a started run without --resume, and a --resume with nothing to resume
         for name, tests, kwargs in (("short", [A], {"commit": "51a967c59b"}), ("dup", [A, A], {}),
@@ -461,10 +548,12 @@ class RunTest(unittest.TestCase):
         self.assertFalse(self.host.stress)
         meta = json.loads(read(os.path.join(self.out("sat"), "run.json")))
         self.assertEqual((meta["concurrency"], meta["stress"], meta["cpus"]), (16, True, None))
-        # a stress that was not running at the end makes the run exit 1, with every row a verdict
-        self.host.start_stress = False
+        # a stress that died during the run makes the run exit 1, with every row a verdict
+        self.host.kill_stress_on = {A}
         self.assertEqual(self.run_profile("saturated", self.out("sat2"), [A]), 1)
         self.assertEqual([r.state for r in proof.read_verdicts(self.out("sat2")).values()], ["SUCCESS"])
+        self.assertEqual(meta_of(self.out("sat2"))["load_problems"],
+                         ["ap-build-local: the stress was not running at the end of the run (pkill exit 1)"])
 
     def test_run_throttled(self):
         self.host.results[A] = GOOD
@@ -535,6 +624,104 @@ class RunTest(unittest.TestCase):
         del self.host.calls[:]
         self.assertEqual(self.run_profile("quiet", out, [A, B, C, D, E], resume=True), 0)
         self.assertEqual(self.host.calls, [])
+
+    def test_resume_end_checks(self):
+        # A1 Important 1: every exit is what run.json records, a --resume with nothing to run included
+        self.host.results[A] = GOOD
+        out = self.out("sat")
+        self.assertEqual(self.run_profile("saturated", out, [A]), 0)
+        # a recorded load problem keeps the run failed, and a finished run needs no replica command
+        set_meta(out, load_problems=["ap-build-local: the stress was not running at the end of the run (pkill exit 1)"])
+        self.host.clear()
+        self.assertEqual(self.run_profile("saturated", out, [A], resume=True), 1)
+        self.assertEqual(self.host.calls, [])
+        # a run killed after its last row (finished_utc null) has its end checks rerun: the stress it left
+        # running is removed and the run passes
+        set_meta(out, load_problems=[], finished_utc=None)
+        self.host.stress = True
+        self.assertEqual(self.run_profile("saturated", out, [A], resume=True), 0)
+        self.assertTrue(meta_of(out)["finished_utc"])
+        self.assertEqual(meta_of(out)["load_problems"], [])
+        self.assertFalse(self.host.stress)
+        # here the end checks find no stress, so the rows may have run unloaded: exit 1, recorded
+        set_meta(out, finished_utc=None)
+        self.assertEqual(self.run_profile("saturated", out, [A], resume=True), 1)
+        self.assertEqual(len(meta_of(out)["load_problems"]), 1)
+
+    def test_load_problems_persist(self):
+        # A1 Important 2: a load problem found by one invocation is kept by the next
+        self.host.results.update({A: GOOD, B: ("FAILURE", ID + "\n" + BUILD_ERROR, {})})
+        self.host.kill_stress_on = {A}
+        out = self.out("sat")
+        self.assertEqual(self.run_profile("saturated", out, [A, B]), 1)
+        problems = meta_of(out)["load_problems"]
+        self.assertEqual(len(problems), 1)
+        self.assertIn("the stress was not running at the end of the run", problems[0])
+        # the resume reruns B under a healthy stress; A ran unloaded, so the run stays failed
+        self.host.kill_stress_on, self.host.results[B] = set(), GOOD
+        self.assertEqual(self.run_profile("saturated", out, [A, B], resume=True), 1)
+        self.assertEqual(meta_of(out)["load_problems"], problems)
+        self.assertEqual({t: r.state for t, r in proof.read_verdicts(out).items()}, {A: "SUCCESS", B: "SUCCESS"})
+
+    def test_run_load_checked(self):
+        # minors a and e: a load that is not there once applied, or fails to apply, is removed and the run
+        # exits 2 before any row; nothing of it is held against the run
+        self.host.results[A] = GOOD
+        self.host.start_stress = False        # docker exec -d returns 0, but no stress worker runs
+        out = self.out("sat")
+        with mock.patch.object(proof, "LOAD_CHECK_S", 0):
+            self.assertEqual(self.run_profile("saturated", out, [A]), 2)
+        self.assertEqual(self.host.replica_runs(), [WARM])
+        self.assertIn(["exec", "ap-build-local", "pkill", "-f", "detfix-stress"], [c[1:] for c in self.host.calls])
+        self.host.start_stress = True
+        self.assertEqual(self.run_profile("saturated", out, [A], resume=True), 0)
+        for name, values in (("quota not read back", {"quota_applies": False}), ("update fails", {"update_rc": 1})):
+            with self.subTest(name):
+                self.host.reset({WARM: WARM_GOOD, A: GOOD})
+                for key, value in values.items():
+                    setattr(self.host, key, value)
+                self.assertEqual(self.run_profile("throttled", self.out(name), [A]), 2)
+                self.assertEqual(self.host.replica_runs(), [WARM])
+                self.assertEqual(len([c for c in self.host.calls if c[1:2] == ["compose"]]), 1)
+                self.assertEqual((self.host.nano, self.host.cpu_max), ("0", "max 100000"))
+
+    def test_run_slots(self):
+        # minor b: a profile that runs 16 at a time needs the replica to report 16 usable SITL slots
+        self.host.results.update({A: GOOD, WARM: ("SUCCESS", ID + "\n=== Waiting for SITL instance (13/13 free) ===\n", {})})
+        self.assertEqual(self.run_profile("saturated", self.out("sat"), [A]), 2)
+        self.assertEqual(self.host.replica_runs(), [WARM])
+        self.assertFalse([c for c in self.host.calls if c[1:3] == ["exec", "-d"]])
+        self.assertEqual(self.run_profile("quiet", self.out("quiet"), [A]), 0)      # 4 at a time needs no more
+        self.host.results[WARM] = GOOD                                               # no report is no evidence
+        self.assertEqual(self.run_profile("throttled", self.out("thr"), [A]), 2)
+        # the recreate pins MAX_SITL_INSTANCES=19, whatever the shell's value
+        self.host.results[WARM] = WARM_GOOD
+        self.host.clear()
+        with mock.patch.dict(os.environ, {"MAX_SITL_INSTANCES": "16"}):
+            self.assertEqual(self.run_profile("throttled", self.out("thr2"), [A]), 0)
+        self.assertEqual(self.host.envs[self.host.index(["compose"])]["MAX_SITL_INSTANCES"], "19")
+
+    def test_run_crash(self):
+        # minors d and e: caffeinate is reaped; an unexpected error stops the run with exit 3, its load removed,
+        # and the unfinished run is never delivered
+        self.host.results.update({A: GOOD, B: GOOD})
+        tests_file = self.out("tests.txt")
+        with open(tests_file, "w", encoding="utf-8") as f:
+            f.write(f"{A}\n{B}\n")
+        argv = ["run", "--profile", "saturated", "--commit", SHA, "--ref", "fcpm/x", "--tests-from", tests_file, "--out"]
+        for name, crash, rc in (("normal", set(), 0), ("crash", {B}, 3)):
+            with self.subTest(name):
+                awake = FakeAwake()
+                self.host.crash_on = crash
+                with mock.patch.object(proof, "_keep_awake", lambda: awake), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(proof.main(argv + [self.out(name)]), rc)
+                self.assertEqual(awake.calls, ["terminate", "wait"])
+                self.assertFalse(self.host.stress)
+        self.assertIsNone(meta_of(self.out("crash"))["finished_utc"])
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(proof.main(["desktop", self.out("crash"), self.out("desk/crash"), "--lane", "x"]), 2)
+        self.assertFalse(os.path.exists(self.out("desk")))
 
     def test_plants(self):
         # the service's own suite listing (python3 -c <snippet> <vehicle>) may load the plant; nothing else may

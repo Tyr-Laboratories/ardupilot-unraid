@@ -14,22 +14,29 @@ proof.py run --profile P --commit SHA --ref REF --out DIR [--tests-from FILE] [-
     Checks that the profile's replica is ready (J11), idle, without a CPU
     quota or stress, and with kernel.randomize_va_space 2 (H41); keeps the
     Mac awake (caffeinate); builds the commit with an unloaded
-    test.Plane.GetCapabilities, the warm-up (H12), which is never a row;
-    applies the profile's load; then runs each test as its own batch, at most
-    the profile's concurrency at a time, fetches it and records its row.
-    FILE holds one full test name per line. --resume continues DIR on the same
-    image: it runs only the tests with no row or a LOST row, never a verdict.
-    Exit 0: every row SUCCESS, FAILURE or ERROR; 1: a LOST row, or the load
-    was not as the profile says or not removed afterwards; 2: a precondition
-    failed, and no row was added; 3: the run stopped early on an unexpected
-    error (fix it, then --resume).
+    test.Plane.GetCapabilities, the warm-up (H12), which is never a row; for
+    a profile that runs 16 at a time, requires the warm-up's log to report 16
+    usable SITL slots; applies the profile's load and checks that it is
+    there; then runs each test as its own batch, at most the profile's
+    concurrency at a time, fetches it and records its row. FILE holds one
+    full test name per line. --resume continues DIR on the same image: it
+    runs only the tests with no row or a LOST row, never a verdict; with none
+    left, it reruns the end checks of a run that never finished them.
+    The exit, a resume's included, is what DIR/run.json records: 0 when every
+    row is SUCCESS, FAILURE or ERROR, the run finished (finished_utc) and it
+    recorded no load problem (and, for hostile, no plant violation); 1
+    otherwise; 2: a precondition failed or the load could not be applied, and
+    no row was added; 3: the run stopped early on an unexpected error (fix it,
+    then --resume).
 proof.py restore
     Stops the saturated profile's stress and removes a CPU quota left on
     ap-build-local, recreating its container; exit 0 once neither is left.
 proof.py desktop RUN_DIR DEST --lane TEXT
-    Delivers a run (RT-37, H4): DEST/GREEN|RED/<Family>.<Test>.{BIN,txt}, its
-    warm-up in DEST/WARMUP/ (J9), and the lane appended to
-    dirname(DEST)/README.md.
+    Delivers a finished run (RT-37, H4): DEST/GREEN|RED/<Family>.<Test>.{BIN,txt},
+    its warm-up in DEST/WARMUP/ (J9), and the lane, with the run's recorded
+    load problems, appended to dirname(DEST)/README.md. Exit 2, with nothing
+    written, when the run has not finished or its run.json or verdicts cannot
+    be read.
 
 Profiles: quiet runs 4 tests at a time; saturated 16, plus one busy loop per
 CPU inside the container (E2); throttled 16, with the container held to 2
@@ -46,8 +53,9 @@ built; a SITL seen running natively makes its row LOST.
 Run directory (compare.py's layout, H39):
   DIR/run.json      label, profile, commit, ref, api, container, image_id,
                     manifest_sha256 (H40), aslr, warmup {batch, state},
-                    concurrency, stress, cpus, started_utc, finished_utc,
-                    tests; hostile adds plant_violations
+                    concurrency, stress, cpus, load_problems (every
+                    invocation's, merged), started_utc, finished_utc, tests;
+                    hostile adds plant_violations
   DIR/verdicts.tsv  test, state, batch, test_id, wall_s
   DIR/tests/<Family>.<Test>/  the row's fetched test (test.log, dataflash/)
   DIR/raw/<batch>/  each batch as fetched; its test moves to DIR/tests/,
@@ -102,6 +110,10 @@ STRESS_TAG = "detfix-stress"
 STRESS = ('i=0; while [ $i -lt $(nproc) ]; do sh -c "while :; do :; done" ' + STRESS_TAG
           + ' & i=$((i+1)); done; wait')
 NO_QUOTA = "max 100000"
+STRESS_WORKER = "done " + STRESS_TAG     # a stress worker's args, not the loop that starts them
+LOAD_CHECK_S, LOAD_POLL_S = 60, 0.5      # how long the stress may take to start (not a verdict)
+SLOTS = 16                                # usable SITL slots for the profiles that run 16 at a time
+MAX_SITL_INSTANCES = "19"                 # the replica's pool: 19, less banned slots 0, 8 and 9
 PLANT_CLEAR = "rm -f /tmp/hostile-plant-mavextra.*"
 PLANT_READ = "cat /tmp/hostile-plant-mavextra.* 2>/dev/null; exit 0"
 
@@ -112,6 +124,7 @@ IMAGE_ID = re.compile(r"sha256:[0-9a-f]{64}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 BUILD_ERROR = re.compile(r"^Build error: ", re.M)
 INFRA_EXIT = re.compile(r"Infrastructure error \(exit code (-?[0-9]+)\)")
+POOL_LINE = re.compile(r"^=== Waiting for SITL instance \(\d+/(\d+) free\) ===$", re.M)
 NATIVE_SITL = re.compile(r"^([^ ]*/)?arduplane(\.real)?( |$)")
 
 # The API is on this machine: never send it through a configured proxy.
@@ -234,18 +247,41 @@ def native_sitl(ps_lines: list[str]) -> list[str]:
     return [line for line in ps_lines if NATIVE_SITL.match(line)]
 
 
-def run_window(tests: list[str], concurrency: int, run_one: Callable[[str], Row]) -> list[Row]:
+def run_window(tests: list[str], concurrency: int, run_one: Callable[[str], Row],
+               stop: threading.Event | None = None) -> list[Row]:
     '''run_one(test) for each test in order, at most concurrency at a time;
-    returns the rows sorted by test. If run_one raises, the tests not yet
-    started never run and the exception propagates.'''
-    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
-        futures = [pool.submit(run_one, test) for test in tests]
+    returns the rows sorted by test. No test starts once stop is set. The
+    first exception sets it before its worker takes another test, so no test
+    starts after a failure; the tests still running finish, then the first
+    exception, in test order, propagates.'''
+    stop = threading.Event() if stop is None else stop
+
+    def guarded(test):
+        if stop.is_set():
+            return None
         try:
-            rows = [future.result() for future in futures]
+            return run_one(test)
         except BaseException:
-            for future in futures:
-                future.cancel()
+            stop.set()
             raise
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+        futures = [pool.submit(guarded, test) for test in tests]
+        try:
+            concurrent.futures.wait(futures, return_when=concurrent.futures.FIRST_EXCEPTION)
+        except BaseException:   # this thread was interrupted (KeyboardInterrupt): start nothing more
+            stop.set()
+            raise
+        finally:
+            if stop.is_set():
+                for future in futures:
+                    future.cancel()
+    for future in futures:
+        if not future.cancelled() and future.exception() is not None:
+            raise future.exception()
+    rows = [future.result() for future in futures if not future.cancelled()]
+    if len(rows) != len(tests) or None in rows:
+        raise RuntimeError("the window stopped before every test ran")
     return sorted(rows, key=lambda row: row.test)
 
 
@@ -289,13 +325,38 @@ def tests_to_run(tests: list[str], done: dict[str, Row]) -> list[str]:
     return [test for test in tests if test not in done or done[test].state == "LOST"]
 
 
+def _deliverable(run_dir):
+    '''(rows, run.json) of a run that may be delivered. Refused, before
+    anything is written, unless both read and the run finished.'''
+    try:
+        rows = read_verdicts(run_dir)
+        meta = _read_json(os.path.join(run_dir, "run.json"))
+    except (OSError, ValueError) as e:
+        raise Refused(f"cannot deliver {run_dir}: {e}") from None
+    if not isinstance(meta, dict):
+        raise Refused(f"cannot deliver {run_dir}: run.json is not a JSON object")
+    if not meta.get("finished_utc"):
+        raise Refused(f"cannot deliver {run_dir}: it has not finished (no finished_utc in run.json); --resume it")
+    warmup = meta.get("warmup")
+    if warmup is not None and not (isinstance(warmup, dict) and isinstance(warmup.get("state"), str)
+                                   and LABEL.fullmatch(str(warmup.get("batch", "")))):
+        raise Refused(f"cannot deliver {run_dir}: run.json has a bad warmup {warmup!r}")
+    problems = meta.get("load_problems", [])
+    if not isinstance(problems, list) or not all(isinstance(p, str) for p in problems):
+        raise Refused(f"cannot deliver {run_dir}: run.json has bad load_problems {problems!r}")
+    return rows, meta
+
+
 def desktop(run_dir: str, dest: str, lane: str) -> tuple[int, int]:
-    '''Deliver a run (H4): its rows to dest/GREEN|RED, its warm-up to
-    dest/WARMUP (J9), and the lane to dirname(dest)/README.md as replica.py's
-    desktop does, plus the warm-up's line. Returns (green, red) of the rows.'''
-    states = {family_name(test): row.state for test, row in read_verdicts(run_dir).items()}
+    '''Deliver a finished run (H4): its rows to dest/GREEN|RED, its warm-up
+    to dest/WARMUP (J9), and the lane to dirname(dest)/README.md as
+    replica.py's desktop does, plus the warm-up's line and the run's recorded
+    load problems. Refused (nothing written) unless the run finished and its
+    verdicts and run.json read. Returns (green, red) of the rows.'''
+    rows, meta = _deliverable(run_dir)
+    states = {family_name(test): row.state for test, row in rows.items()}
     green, red = replica.desktop_export(os.path.join(run_dir, "tests"), states, dest)
-    warmup = _read_json(os.path.join(run_dir, "run.json")).get("warmup")
+    warmup = meta.get("warmup")
     if warmup:
         replica.desktop_export(os.path.join(run_dir, "raw", warmup["batch"]),
                                {family_name(WARMUP_TEST): warmup["state"]}, os.path.join(dest, "WARMUP"))
@@ -304,6 +365,8 @@ def desktop(run_dir: str, dest: str, lane: str) -> tuple[int, int]:
     text = f"## {os.path.basename(dest)}\n\n{lane}\n\nGREEN {green}, RED {red}\n"
     if warmup:
         text += f"\nwarm-up {warmup['state']} (build only, not a result row)\n"
+    if meta.get("load_problems"):
+        text += "\nload problems: " + "; ".join(meta["load_problems"]) + "\n"
     separator = "\n" if os.path.isfile(readme) and os.path.getsize(readme) else ""
     with open(readme, "a", encoding="utf-8") as f:
         f.write(separator + text)
@@ -562,6 +625,47 @@ def _load(p):
         _docker("update", "--cpus", str(p.cpus), p.container)
 
 
+def _verify_load(p):
+    '''The load is there once applied (minor a): one stress worker running per
+    CPU, and the quota read back from cpu.max. Refused otherwise. The stress
+    gets LOAD_CHECK_S to start; that wall-clock bound decides no verdict.'''
+    if p.stress:
+        cpus = _docker("exec", p.container, "nproc")
+        if not cpus.isdigit():
+            raise Refused(f"{p.container}: nproc gave {cpus!r}")
+        deadline = time.monotonic() + LOAD_CHECK_S
+        while True:
+            proc = _run([DOCKER, "exec", p.container, "pgrep", "-c", "-f", STRESS_WORKER])
+            running = proc.stdout.strip()
+            if proc.returncode in (0, 1) and running.isdigit() and int(running) >= int(cpus):
+                break
+            if time.monotonic() >= deadline:
+                raise Refused(f"{p.container}: {running or '?'} of {cpus} stress workers running "
+                              f"{LOAD_CHECK_S} s after the stress started")
+            time.sleep(LOAD_POLL_S)
+    if p.cpus is not None:
+        want = f"{p.cpus * 100000} 100000"
+        got = _docker("exec", p.container, "cat", "/sys/fs/cgroup/cpu.max")
+        if got != want:
+            raise Refused(f"{p.container}: cpu.max reads {got!r} after docker update --cpus {p.cpus}, not {want!r}")
+
+
+def _check_slots(p, out, batch):
+    '''A profile that runs 16 at a time needs 16 usable SITL slots, as the
+    replica reports them in the warm-up's log, "Waiting for SITL instance
+    (n/16 free)" (minor b). Refused otherwise.'''
+    if p.concurrency < SLOTS:
+        return
+    try:
+        with open(os.path.join(out, "raw", batch, family_name(WARMUP_TEST), "test.log"), encoding="latin-1") as f:
+            pools = POOL_LINE.findall(f.read())
+    except OSError:
+        pools = []
+    if not pools or int(pools[-1]) != SLOTS:
+        raise Refused(f"{p.container} reports {pools[-1] if pools else 'no'} usable SITL slots, not {SLOTS}: "
+                      f"run it with MAX_SITL_INSTANCES={MAX_SITL_INSTANCES}")
+
+
 def _quota_left(container):
     '''What is left of a CPU quota: none once NanoCpus is 0 and cpu.max is "max 100000".'''
     nano = _run([DOCKER, "inspect", "-f", "{{.HostConfig.NanoCpus}}", container])
@@ -576,9 +680,11 @@ def _quota_left(container):
 
 def _recreate(container):
     '''Remove a CPU quota by recreating ap-build-local (docker update --cpus 0
-    keeps it); returns what is still wrong.'''
-    rc = _run([DOCKER, "compose", "-f", COMPOSE, "up", "-d", "--force-recreate", "--no-build"],
-              env=compose_env(os.environ)).returncode
+    keeps it), its pool pinned to MAX_SITL_INSTANCES=19 whatever the shell
+    has (minor b); returns what is still wrong.'''
+    env = compose_env(os.environ)
+    env["MAX_SITL_INSTANCES"] = MAX_SITL_INSTANCES
+    rc = _run([DOCKER, "compose", "-f", COMPOSE, "up", "-d", "--force-recreate", "--no-build"], env=env).returncode
     return ([f"docker compose up --force-recreate: exit {rc}"] if rc else []) + _quota_left(container)
 
 
@@ -649,25 +755,72 @@ def _rows_exit(rows):
     return 1 if any(row.state == "LOST" for row in rows.values()) else 0
 
 
+def _union(old, new):
+    '''old, then what of new old lacks: evidence is merged, never replaced.'''
+    return list(dict.fromkeys([*old, *new]))
+
+
+def _write_meta(out, meta):
+    _write_atomic(os.path.join(out, "run.json"), json.dumps(meta, indent=1) + "\n")
+
+
+def _run_exit(p, meta, done):
+    '''The run's exit as its run.json records it (A1 Important 1): 0 when
+    every row is a verdict, the run finished, and it recorded no load problem
+    (and, for hostile, no plant violation); 1 otherwise.'''
+    if _rows_exit(done) or not meta.get("finished_utc") or meta.get("load_problems"):
+        return 1
+    if p.name == HOSTILE and meta.get("plant_violations"):
+        return 1
+    return 0
+
+
+def _record_load(out, meta, problems):
+    '''Merge an invocation's load problems into run.json (A1 Important 2).'''
+    for problem in problems:
+        print(f"proof.py: {problem}", file=sys.stderr)
+    meta["load_problems"] = _union(meta.get("load_problems") or [], problems)
+    _write_meta(out, meta)
+
+
+def _finish(p, out, meta):
+    '''The end checks after the last row (for hostile, the plant check), then
+    finished_utc.'''
+    if p.name == HOSTILE:
+        meta["plant_violations"] = _plant_check(p, out)
+    meta["finished_utc"] = _utc()
+    _write_meta(out, meta)
+
+
 def run_profile(profile: str, commit: str, ref: str, out: str, tests: list[str],
                 label: str | None = None, resume: bool = False) -> int:
-    '''proof.py run: returns its exit status (see the module docstring).'''
+    '''proof.py run: returns its exit status (see the module docstring), as
+    the run's run.json records it.'''
     p = PROFILES[profile]
     label = label or f"{p.name}-{commit[:10]}"
-    awake, loaded, problems = None, False, []
+    try:
+        _check_args(commit, tests, label)
+        tests = sorted(tests)
+        meta, done = _open_run(out, {
+            "label": label, "profile": p.name, "commit": commit, "ref": ref, "api": p.api,
+            "container": p.container, "image_id": None, "manifest_sha256": None, "aslr": None,
+            "warmup": None, "concurrency": p.concurrency, "stress": p.stress, "cpus": p.cpus,
+            "load_problems": [], "started_utc": _utc(), "finished_utc": None, "tests": tests}, resume)
+    except Refused as e:
+        print(f"proof.py: {e}", file=sys.stderr)
+        return 2
+    meta.setdefault("load_problems", [])
+    todo = tests_to_run(tests, done)
+    if not todo:
+        print(f"proof.py: {out}: every test has a verdict", file=sys.stderr)
+        if not meta.get("finished_utc"):
+            # the invocation that ran the last rows stopped before its end checks: run them now
+            _record_load(out, meta, _unload(p))
+            _finish(p, out, meta)
+        return _run_exit(p, meta, done)
+    awake, loaded, window = None, False, False
     try:
         try:
-            _check_args(commit, tests, label)
-            tests = sorted(tests)
-            meta, done = _open_run(out, {
-                "label": label, "profile": p.name, "commit": commit, "ref": ref, "api": p.api,
-                "container": p.container, "image_id": None, "manifest_sha256": None, "aslr": None,
-                "warmup": None, "concurrency": p.concurrency, "stress": p.stress, "cpus": p.cpus,
-                "started_utc": _utc(), "finished_utc": None, "tests": tests}, resume)
-            todo = tests_to_run(tests, done)
-            if not todo:
-                print(f"proof.py: {out}: every test has a verdict", file=sys.stderr)
-                return _rows_exit(done)
             awake = _keep_awake()
             _check_replica(p)
             identity = _run_identity(p)
@@ -679,16 +832,21 @@ def run_profile(profile: str, commit: str, ref: str, out: str, tests: list[str],
             stamp = _stamp()
             os.makedirs(os.path.join(out, "tests"), exist_ok=True)
             meta["warmup"] = _warmup(p, commit, ref, out, f"{label}-warmup-{stamp}")
+            _check_slots(p, out, meta["warmup"]["batch"])
             if p.wrapper is not None and _run([DOCKER, "exec", p.container, "test", "-x", _template(commit)]).returncode:
                 raise Refused(f"{p.container} holds no {_template(commit)}: the warm-up did not build {commit} (H12)")
-            meta.update(image_id=identity[0], manifest_sha256=identity[1], aslr=2, finished_utc=None)
+            meta.update(image_id=identity[0], manifest_sha256=identity[1], aslr=2)
             write_verdicts(out, list(done.values()))
-            _write_atomic(os.path.join(out, "run.json"), json.dumps(meta, indent=1) + "\n")
+            _write_meta(out, meta)
             loaded = True
             _load(p)
+            _verify_load(p)
         except Refused as e:
             print(f"proof.py: {e}", file=sys.stderr)
             return 2
+        window = True
+        meta["finished_utc"] = None
+        _write_meta(out, meta)
         number = {test: n for n, test in enumerate(tests, 1)}
         lock = threading.Lock()
 
@@ -707,17 +865,17 @@ def run_profile(profile: str, commit: str, ref: str, out: str, tests: list[str],
 
         run_window(todo, p.concurrency, run_one)
     finally:
-        if loaded:
-            problems = _unload(p)
-        for problem in problems:
-            print(f"proof.py: {problem}", file=sys.stderr)
+        problems = _unload(p) if loaded else []
+        if window:      # only an invocation that ran rows records its load problems
+            _record_load(out, meta, problems)
+        else:
+            for problem in problems:
+                print(f"proof.py: {problem}", file=sys.stderr)
         if awake is not None:
             awake.terminate()
-    if p.name == HOSTILE:
-        meta["plant_violations"] = _plant_check(p, out)
-    meta["finished_utc"] = _utc()
-    _write_atomic(os.path.join(out, "run.json"), json.dumps(meta, indent=1) + "\n")
-    return max(_rows_exit(done), 1 if problems or meta.get("plant_violations") else 0)
+            awake.wait()
+    _finish(p, out, meta)
+    return _run_exit(p, meta, done)
 
 
 def _parser():
@@ -767,6 +925,9 @@ def main(argv=None):
     if args.command == "desktop":
         try:
             desktop(args.run_dir, args.dest, args.lane)
+        except Refused as e:
+            print(f"proof.py: {e}", file=sys.stderr)
+            return 2
         except (OSError, ValueError, KeyError, TypeError) as e:
             print(f"proof.py: {e}", file=sys.stderr)
             return 1
