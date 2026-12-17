@@ -8,6 +8,7 @@ written with test_compare's make_run.
 
 import contextlib
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -21,6 +22,9 @@ F12 = F.replace("10 sim-seconds", "12 sim-seconds")
 OTHER = 'FAILED: "X (d)": NotAchievedException(\'Mode is FBWA, not MANUAL\') (see /p)'
 FF = [("FAILURE", F), ("FAILURE", F)]
 BIN = {"00000001.BIN": b"x"}    # every det and rerun test has this one BIN, so a pair compares SAME (NOBIN ruling)
+CTRL = "331c156c7c5a26aa52507e91ec34b019ac169999"
+STOCK = "74c45fc973e12f10e8c74ca0111c9965d91e7efa"
+UNIVERSE = {"test.Plane.StockOnly"}    # a valid stock universe that holds none of the REDs below
 
 
 def row(cls):
@@ -34,10 +38,16 @@ class ClassifyTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = tmp.name
 
-    def run_dir(self, root, name, rows, bins=BIN):
-        '''A run directory with one row per (test, state, log text); each log is ID + "\\n" + text.'''
+    def run_dir(self, root, name, rows, bins=BIN, commit=None, image_id=None):
+        '''A run directory with one row per (test, state, log text); each log is ID + "\\n" + text. commit and
+        image_id, when given, go into its run.json.'''
         path = os.path.join(root, name)
         make_run(path, {test: (state, dict(bins), ID + "\n" + text) for test, state, text in rows})
+        with open(os.path.join(path, "run.json"), encoding="utf-8") as f:
+            meta = json.load(f)
+        meta.update({k: v for k, v in (("commit", commit), ("image_id", image_id)) if v is not None})
+        with open(os.path.join(path, "run.json"), "w", encoding="utf-8") as f:
+            json.dump(meta, f)
         return path
 
     def classify_one(self, test=X, det=("FAILURE", F), rerun=None, ctrl=FF, stock=(), universe=False, bins=BIN):
@@ -46,9 +56,11 @@ class ClassifyTest(unittest.TestCase):
         root = tempfile.mkdtemp(dir=self.tmp)
         det_dir = self.run_dir(root, "det", [(test, *det)], bins)
         rerun_dir = self.run_dir(root, "rerun", [(test, *(rerun or det))], bins)
-        ctrl_dirs = [self.run_dir(root, f"ctrl{n}", [] if r is None else [(test, *r)]) for n, r in enumerate(ctrl)]
-        stock_dirs = [self.run_dir(root, f"stock{n}", [] if r is None else [(test, *r)]) for n, r in enumerate(stock)]
-        rows = classify.classify(det_dir, rerun_dir, ctrl_dirs, stock_dirs, {test} if universe else set())
+        ctrl_dirs = [self.run_dir(root, f"ctrl{n}", [] if r is None else [(test, *r)], commit=CTRL)
+                     for n, r in enumerate(ctrl)]
+        stock_dirs = [self.run_dir(root, f"stock{n}", [] if r is None else [(test, *r)], commit=STOCK)
+                      for n, r in enumerate(stock)]
+        rows = classify.classify(det_dir, rerun_dir, ctrl_dirs, stock_dirs, UNIVERSE | ({test} if universe else set()))
         self.assertEqual([r.test for r in rows], [test])
         return rows[0]
 
@@ -83,6 +95,9 @@ class ClassifyTest(unittest.TestCase):
              "INTENTIONAL"),
             # STOCK-ALSO-FAILS needs every stock result to fail the same way
             ("stock FF, one differs", {"stock": [("FAILURE", F12), ("FAILURE", OTHER)], "universe": True}, "UNEXPLAINED"),
+            # minor 3: a missing failure message matches nothing, so a stock run without one explains nothing
+            ("no failure message anywhere", {"det": ("FAILURE", "no message"), "ctrl": [("FAILURE", "x")] * 2,
+                                             "stock": [("FAILURE", "y")] * 2, "universe": True}, "UNEXPLAINED"),
         ]
         for name, kwargs, cls in cases:
             with self.subTest(name):
@@ -94,6 +109,9 @@ class ClassifyTest(unittest.TestCase):
         self.assertIn("same normalized signature", noted.why)
         for ctrl in ([("SUCCESS", ""), ("SUCCESS", "")], [("SUCCESS", ""), ("FAILURE", OTHER)]):
             self.assertNotIn("same normalized signature", self.classify_one(ctrl=ctrl).why, ctrl)
+        # minor 3: two missing failure messages are not the same signature
+        self.assertNotIn("same normalized signature",
+                         self.classify_one(det=("FAILURE", "no message"), ctrl=[("SUCCESS", ""), ("FAILURE", "x")]).why)
 
     def test_row_fields(self):
         r = self.classify_one(stock=[("FAILURE", F12), ("FAILURE", F12)], universe=True)
@@ -104,22 +122,64 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(r.stock_sig, sig.replace("10", "12") + " | " + sig.replace("10", "12"))
 
     def test_compare_fails_closed(self):
-        # Task 31 ruling: a comparison that raises (here the rerun is the det run itself, then an unreadable
-        # rerun) or no rerun at all leaves every RED DET-UNSTABLE
+        # Task 31 ruling: a comparison that raises (here an unreadable rerun) or no rerun at all leaves every
+        # RED DET-UNSTABLE (the det run given as its own rerun is refused: test_inputs_refused)
         root = tempfile.mkdtemp(dir=self.tmp)
         det = self.run_dir(root, "det", [(X, "FAILURE", F), ("test.Plane.Y", "FAILURE", F), ("test.Plane.Z", "SUCCESS", "")])
-        ctrl = [self.run_dir(root, f"ctrl{n}", [(X, "FAILURE", F), ("test.Plane.Y", "FAILURE", F)]) for n in (1, 2)]
-        for rerun in (det, os.path.join(root, "absent"), None):
-            rows = classify.classify(det, rerun, ctrl, [], set())
+        ctrl = [self.run_dir(root, f"ctrl{n}", [(X, "FAILURE", F), ("test.Plane.Y", "FAILURE", F)], commit=CTRL)
+                for n in (1, 2)]
+        for rerun in (os.path.join(root, "absent"), None):
+            rows = classify.classify(det, rerun, ctrl, [], UNIVERSE)
             self.assertEqual([(r.test, r.cls) for r in rows], [(X, "DET-UNSTABLE"), ("test.Plane.Y", "DET-UNSTABLE")], rerun)
         # a rerun on another image has no per-test rows at all
         other = os.path.join(root, "other")
         make_run(other, {X: ("FAILURE", dict(BIN), ID + "\n" + F)}, image_id="sha256:" + "e" * 64)
-        self.assertEqual({r.cls for r in classify.classify(det, other, ctrl, [], set())}, {"DET-UNSTABLE"})
+        self.assertEqual({r.cls for r in classify.classify(det, other, ctrl, [], UNIVERSE)}, {"DET-UNSTABLE"})
         # a RED that was not rerun is DET-UNSTABLE; one that was is classified
         only_x = self.run_dir(root, "only_x", [(X, "FAILURE", F)])
-        self.assertEqual([(r.test, r.cls) for r in classify.classify(det, only_x, ctrl, [], set())],
+        self.assertEqual([(r.test, r.cls) for r in classify.classify(det, only_x, ctrl, [], UNIVERSE)],
                          [(X, "FORK-ONLY-FAILS"), ("test.Plane.Y", "DET-UNSTABLE")])
+
+    def test_inputs_refused(self):
+        # A2 Important 2 and minor 2: inputs that would make a class meaningless are refused (ValueError; the CLI
+        # exits 2): an empty or malformed stock universe, a directory given twice, a control run not at $CTRL, a
+        # stock run not at $STOCK, or a control or stock run on another image than the det run's
+        root = tempfile.mkdtemp(dir=self.tmp)
+        det = self.run_dir(root, "det", [(X, "FAILURE", F)])
+        rerun = self.run_dir(root, "rerun", [(X, "FAILURE", F)])
+        ctrl = [self.run_dir(root, f"ctrl{n}", [(X, "FAILURE", F)], commit=CTRL) for n in (1, 2)]
+        stock = [self.run_dir(root, f"stock{n}", [(X, "FAILURE", F)], commit=STOCK) for n in (1, 2)]
+        self.assertEqual(len(classify.classify(det, rerun, ctrl, stock, UNIVERSE)), 1)
+        link = os.path.join(root, "link")
+        os.symlink(ctrl[0], link)
+        other = "sha256:" + "e" * 64
+        cases = [
+            ("empty universe", det, rerun, ctrl, stock, set()),
+            ("universe name without test.", det, rerun, ctrl, stock, {"Plane.X"}),
+            ("a control run given twice", det, rerun, [ctrl[0], ctrl[0]], stock, UNIVERSE),
+            ("a control run again through a link", det, rerun, [ctrl[0], link], stock, UNIVERSE),
+            ("det as its own rerun", det, det, ctrl, stock, UNIVERSE),
+            ("a control run at stock", det, rerun, [self.run_dir(root, "c_stock", [], commit=STOCK), ctrl[1]], stock,
+             UNIVERSE),
+            ("a control run with no commit", det, rerun, [self.run_dir(root, "c_none", []), ctrl[1]], stock, UNIVERSE),
+            ("a stock run at the control commit", det, rerun, ctrl, [self.run_dir(root, "s_ctrl", [], commit=CTRL)], UNIVERSE),
+            ("a control run on another image", det, rerun,
+             [self.run_dir(root, "c_image", [], commit=CTRL, image_id=other), ctrl[1]], stock, UNIVERSE),
+            ("a stock run on another image", det, rerun, ctrl,
+             [self.run_dir(root, "s_image", [], commit=STOCK, image_id=other)], UNIVERSE),
+        ]
+        for name, *args in cases:
+            with self.subTest(name), self.assertRaises(ValueError):
+                classify.classify(*args)
+        empty, out = os.path.join(root, "empty.txt"), os.path.join(root, "out.tsv")
+        with open(empty, "w", encoding="utf-8"):
+            pass
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            self.assertEqual(classify.main(["run", "--det", det, "--det-rerun", rerun, "--control", *ctrl, "--stock", *stock,
+                                            "--stock-universe", empty, "--out", out]), 2)
+        self.assertEqual(len(err.getvalue().splitlines()), 1)
+        self.assertFalse(os.path.exists(out))
 
     def test_d2_d3(self):
         self.assertEqual(classify.d2_d3([row("LAYER-DEFECT")]), (False, True))
@@ -137,8 +197,8 @@ class ClassifyTest(unittest.TestCase):
         reds = [(X, "FAILURE", F), (y, "FAILURE", F)]
         det = self.run_dir(root, "det", reds + [("test.Plane.Z", "SUCCESS", "")])
         rerun = self.run_dir(root, "rerun", reds)
-        ctrl = [self.run_dir(root, f"ctrl{n}", reds) for n in (1, 2)]
-        stock = [self.run_dir(root, f"stock{n}", [(y, "FAILURE", F12)]) for n in (1, 2)]
+        ctrl = [self.run_dir(root, f"ctrl{n}", reds, commit=CTRL) for n in (1, 2)]
+        stock = [self.run_dir(root, f"stock{n}", [(y, "FAILURE", F12)], commit=STOCK) for n in (1, 2)]
         universe = os.path.join(root, "universe.txt")
         with open(universe, "w", encoding="utf-8") as f:
             f.write(y + "\n")

@@ -10,8 +10,11 @@ classify.py run --det DIR [--det-rerun DIR] --control DIR DIR --stock DIR [DIR .
     Writes one row per RED of --det to TSV, then prints "<CLASS>=<n>" per
     class and "D2=PASS|FAIL D3=PASS|FAIL". FILE lists the tests that exist at
     stock, one per line. Exit 0 iff D2 and D3 both pass, 1 if either fails,
-    2 if it cannot classify: --det has no rows, a run is unreadable, or a
-    usage error.
+    2 if it cannot classify: --det has no rows, a run is unreadable, the
+    stock universe is empty or holds a name that is not a full Plane or
+    QuadPlane test, a directory is given twice, a control run is not at
+    CTRL (the free-running base, I5) or a stock run not at STOCK, a control
+    or stock run is on another image than --det's, or a usage error.
 classify.py signatures DIR
     Prints "test\\tstate\\tsignature" for each non-SUCCESS row of DIR.
 
@@ -36,8 +39,9 @@ Classes, the first that applies:
   FORK-ONLY-FAILS   not a stock test, and it fails free-running at the base too
 Only SUCCESS and FAILURE rows count as control or stock results (V23); an
 ERROR, a LOST row or no row is none. A normalized signature has every number
-replaced by #. D2 fails on any LAYER-DEFECT; D3 on any DET-UNSTABLE, INFRA or
-UNEXPLAINED.
+replaced by #; a log with no failure message ("no log", "no FAILED line")
+has no signature, so it matches nothing. D2 fails on any LAYER-DEFECT; D3 on
+any DET-UNSTABLE, INFRA or UNEXPLAINED.
 
 Built on FC-PM's rebase-4.7.3-tools/classify.py (INTENTIONAL, KNOWN, RULES
 without the old layer's stall rules, FAIL_RE, STEP_RE, signature).
@@ -45,6 +49,7 @@ without the old layer's stall rules, FAIL_RE, STEP_RE, signature).
 
 import argparse
 import collections
+import json
 import os
 import re
 import sys
@@ -77,9 +82,13 @@ RULES = [
      r"Terrain pending="),
 ]
 
+CTRL = "331c156c7c5a26aa52507e91ec34b019ac169999"     # the control runs' commit (I5)
+STOCK = "74c45fc973e12f10e8c74ca0111c9965d91e7efa"    # the stock runs' commit
+
 FAIL_RE = re.compile(r'FAILED: "[^"]*": (.*?) \(see ')
 STEP_RE = re.compile(r">>>> FAILED STEP: \S+ at .*?\d{4}(?: \((.*)\))?$")
 NUMBER = re.compile(r"\d+(\.\d+)?")
+NO_MESSAGE, NO_LOG = "no FAILED line (server ERROR / killed)", "no log"     # signature()'s placeholders
 RESULTS = ("SUCCESS", "FAILURE")
 TSV_HEADER = "test\tdet\trerun\tctrl\tstock\tclass\twhy\tdet_sig\tctrl_sig\tstock_sig"
 
@@ -108,12 +117,17 @@ def signature(text: str) -> str:
         s = STEP_RE.search(line)
         if s and s.group(1):
             return s.group(1)[:160]
-    return "no FAILED line (server ERROR / killed)" if text else "no log"
+    return NO_MESSAGE if text else NO_LOG
 
 
 def normalize(sig: str) -> str:
     '''sig with each number replaced by #.'''
     return NUMBER.sub("#", sig)
+
+
+def _same(a, b):
+    '''Two failure signatures match: both are real messages, equal once normalized (minor 3).'''
+    return a not in (NO_MESSAGE, NO_LOG) and b not in (NO_MESSAGE, NO_LOG) and normalize(a) == normalize(b)
 
 
 def _log(run, test):
@@ -173,7 +187,7 @@ def _class(test, state, log, sig, repeat, no_repeat, ctrl, stock, in_universe):
     states = "/".join(s for s, _ in ctrl)
     if any(s == "SUCCESS" for s, _ in ctrl):
         why = f"passes free-running at the base (control {states})"
-        if any(s == "FAILURE" and normalize(c) == normalize(sig) for s, c in ctrl):
+        if any(s == "FAILURE" and _same(c, sig) for s, c in ctrl):
             why += "; the other control run fails with the same normalized signature"
         return "LAYER-DEFECT", why
     results = [s for s, _ in ctrl if s in RESULTS]
@@ -192,7 +206,7 @@ def _class(test, state, log, sig, repeat, no_repeat, ctrl, stock, in_universe):
         return "UNEXPLAINED", f"{len(results)} stock results (stock {stock_states}; only SUCCESS and FAILURE count)"
     if any(s == "SUCCESS" for s, _ in results):
         return "FORK-BEHAVIOR", f"stock passes it (stock {stock_states})"
-    if all(normalize(c) == normalize(sig) for _, c in results):
+    if all(_same(c, sig) for _, c in results):
         label = _rule(log, "ENV")
         if label:
             return "ENV", label
@@ -200,10 +214,53 @@ def _class(test, state, log, sig, repeat, no_repeat, ctrl, stock, in_universe):
     return "UNEXPLAINED", "stock fails differently"
 
 
+def _same_dir(a, b):
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.realpath(a) == os.path.realpath(b)
+
+
+def _run_meta(run):
+    with open(os.path.join(run, "run.json"), encoding="utf-8") as f:
+        meta = json.load(f)
+    if not isinstance(meta, dict):
+        raise ValueError(f"{run}/run.json is not a JSON object")
+    return meta
+
+
+def _check_inputs(det, det_rerun, control, stock, stock_universe):
+    '''ValueError unless the inputs can be classified (A2 Important 2, minor 2):
+    a stock universe of full Plane and QuadPlane test names, no directory given
+    twice, every control run at CTRL and every stock run at STOCK, all on the
+    det run's image.'''
+    bad = sorted(name for name in stock_universe if not proof.FULL_TEST.fullmatch(name))
+    if not stock_universe or bad:
+        raise ValueError(f"the stock universe needs full Plane or QuadPlane test names: "
+                         f"{', '.join(bad[:3]) if bad else 'it is empty'}")
+    dirs = [det] + ([det_rerun] if det_rerun is not None else []) + list(control) + list(stock)
+    for n, a in enumerate(dirs):
+        for b in dirs[n + 1:]:
+            if _same_dir(a, b):
+                raise ValueError(f"the same directory is given twice: {a} and {b}")
+    image = _run_meta(det).get("image_id")
+    if not image:
+        raise ValueError(f"{det}/run.json has no image_id")
+    for runs, commit, what in ((control, CTRL, "control"), (stock, STOCK, "stock")):
+        for run in runs:
+            meta = _run_meta(run)
+            if meta.get("commit") != commit:
+                raise ValueError(f"the {what} run {run} is at {meta.get('commit')}, not {commit}")
+            if meta.get("image_id") != image:
+                raise ValueError(f"the {what} run {run} is on image {meta.get('image_id')}, not {det}'s {image}")
+
+
 def classify(det: str, det_rerun: str | None, control: list[str], stock: list[str],
              stock_universe: set[str]) -> list[ClassRow]:
     '''One ClassRow per non-SUCCESS test of det, sorted by test. ValueError if
-    det has no rows at all; OSError or ValueError if a run is unreadable.'''
+    the inputs cannot be classified (_check_inputs) or det has no rows at all;
+    OSError or ValueError if a run is unreadable.'''
+    _check_inputs(det, det_rerun, control, stock, stock_universe)
     det_rows = proof.read_verdicts(det)
     if not det_rows:
         raise ValueError(f"nothing to classify: no rows in {det}")
