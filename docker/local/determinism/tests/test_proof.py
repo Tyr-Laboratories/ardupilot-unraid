@@ -14,6 +14,7 @@ import io
 import itertools
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -110,6 +111,7 @@ class FakeHost:
         self.stress, self.nproc = False, 8
         self.start_stress = True         # docker exec -d really starts the stress
         self.kill_stress_on = set()      # the stress dies while these tests run
+        self.kill_quota_on = set()       # the quota is removed (a recreate from another shell) while these run
         self.crash_on = set()            # replica.py fetch of these tests raises
         self.update_rc, self.quota_applies = 0, True
         self.recreate_restores = True    # docker compose up --force-recreate drops the quota
@@ -142,6 +144,8 @@ class FakeHost:
                 self.markers.setdefault(HOSTILE, []).append(self.plants[test])
             if test in self.kill_stress_on:
                 self.stress = False
+            if test in self.kill_quota_on:
+                self.nano, self.cpu_max = "0", "max 100000"
             state = self.results[test][0]
             return self.done(0 if state == "SUCCESS" else 1, f"{test}\t{state}\n")
         assert cmd[0] == "fetch" and cmd[2] == "--dest", cmd
@@ -479,6 +483,29 @@ class RunTest(unittest.TestCase):
     def out(self, name):
         return os.path.join(self.tmp, name)
 
+    def killed_after_window(self, profile, out, tests, **kwargs):
+        '''run_profile, then the run directory and the fake host's stress rewound to how they stood when its
+        window ended, its rows all landed or one raised: what a SIGKILL right then leaves (nothing after the
+        window ran). Returns what run_profile returned or raised.'''
+        snapshot, stress, real_window = out + ".at-kill", [], proof.run_window
+
+        def window_then_snapshot(*args, **kw):
+            try:
+                return real_window(*args, **kw)
+            finally:
+                shutil.copytree(out, snapshot)
+                stress.append(self.host.stress)
+
+        with mock.patch.object(proof, "run_window", window_then_snapshot):
+            try:
+                result = self.run_profile(profile, out, tests, **kwargs)
+            except Exception as e:
+                result = e
+        shutil.rmtree(out)
+        os.rename(snapshot, out)
+        self.host.stress = stress[0]
+        return result
+
     def test_run_json_identity(self):
         # Task 31 ruling (H40): a run directory written by proof.py records the image ID and the
         # manifest sha256, so two runs from one image and manifest compare without an IDENTITY row
@@ -511,8 +538,11 @@ class RunTest(unittest.TestCase):
         meta = json.loads(read(os.path.join(out, "run.json")))
         self.assertEqual(sorted(meta), sorted(["label", "profile", "commit", "ref", "api", "container", "image_id",
                                                "manifest_sha256", "aslr", "warmup", "concurrency", "stress", "cpus",
-                                               "load_problems", "started_utc", "finished_utc", "tests"]))
+                                               "load_problems", "started_utc", "finished_utc", "tests", "windows"]))
         self.assertEqual(meta["load_problems"], [])
+        self.assertEqual(meta["windows"], [{"stamp": "20261216T000001Z", "rows": meta["windows"][0]["rows"],
+                                            "end_check": "done", "load_problems": []}])
+        self.assertEqual(sorted(meta["windows"][0]["rows"]), [A, B])
         self.assertEqual({k: meta[k] for k in ("label", "profile", "commit", "ref", "container", "aslr", "warmup",
                                                "concurrency", "stress", "cpus", "tests")},
                          {"label": "quiet-51a967c59b", "profile": "quiet", "commit": SHA, "ref": "fcpm/x",
@@ -609,6 +639,12 @@ class RunTest(unittest.TestCase):
         self.host.recreate_restores = False
         self.assertEqual(self.run_profile("throttled", self.out("thr2"), [A]), 1)
         self.assertEqual([r.state for r in proof.read_verdicts(self.out("thr2")).values()], ["SUCCESS"])
+        # O1: a quota removed while the rows ran (here by a recreate from another shell) is a load problem
+        self.host.nano, self.host.cpu_max, self.host.recreate_restores = "0", "max 100000", True
+        self.host.kill_quota_on = {A}
+        self.assertEqual(self.run_profile("throttled", self.out("thr3"), [A]), 1)
+        self.assertEqual(meta_of(self.out("thr3"))["load_problems"],
+                         ["ap-build-local: the quota was not in place at the end of the run (cpu.max 'max 100000')"])
 
     def test_run_lost_and_resume(self):
         self.host.results.update({
@@ -668,18 +704,95 @@ class RunTest(unittest.TestCase):
         self.host.clear()
         self.assertEqual(self.run_profile("saturated", out, [A], resume=True), 1)
         self.assertEqual(self.host.calls, [])
-        # a run killed after its last row (finished_utc null) has its end checks rerun: the stress it left
-        # running is removed and the run passes
+        # N2: the end check ran (it removed the stress and found nothing), then the invocation stopped before
+        # finished_utc: the no-op resume repeats no check, so it records no false problem
         set_meta(out, load_problems=[], finished_utc=None)
-        self.host.stress = True
+        self.host.clear()
         self.assertEqual(self.run_profile("saturated", out, [A], resume=True), 0)
-        self.assertTrue(meta_of(out)["finished_utc"])
         self.assertEqual(meta_of(out)["load_problems"], [])
-        self.assertFalse(self.host.stress)
-        # here the end checks find no stress, so the rows may have run unloaded: exit 1, recorded
-        set_meta(out, finished_utc=None)
+        self.assertTrue(meta_of(out)["finished_utc"])
+        self.assertFalse([c for c in self.host.calls if "pkill" in c])
+        # N3: a run killed after its last row (its end check never ran): its rows' load is unverified, so the
+        # run exits 1 and says why. What removing the killed invocation's load finds (here nothing, as
+        # proof.py restore ran first) is not held against the run: its window is unverified already
+        out = self.out("killed")
+        self.killed_after_window("saturated", out, [A])
+        self.assertEqual((meta_of(out)["finished_utc"], meta_of(out)["windows"][0]["end_check"]), (None, None))
+        self.assertTrue(self.host.stress)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(proof.main(["restore"]), 0)
         self.assertEqual(self.run_profile("saturated", out, [A], resume=True), 1)
-        self.assertEqual(len(meta_of(out)["load_problems"]), 1)
+        stamp = meta_of(out)["windows"][0]["stamp"]
+        self.assertEqual(meta_of(out)["load_problems"],
+                         [f"load unverified for 1 rows run by an interrupted window ({stamp})"])
+        self.assertEqual(meta_of(out)["windows"][0]["end_check"], "unverified")
+        self.assertTrue(meta_of(out)["finished_utc"])
+        # a window killed before any row landed leaves no row unverified
+        out = self.out("early")
+        self.host.crash_on = {A}
+        self.assertIsInstance(self.killed_after_window("saturated", out, [A]), OSError)
+        self.host.crash_on = set()
+        self.assertEqual(meta_of(out)["windows"][0]["rows"], [])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(proof.main(["restore"]), 0)        # the killed invocation left its stress running
+        self.assertEqual(self.run_profile("saturated", out, [A], resume=True), 0)
+        self.assertEqual(meta_of(out)["load_problems"], [])
+        # a run.json without a valid windows record is never resumed: what its end checks found is unknown
+        for windows in (None, [{"stamp": stamp, "rows": [A], "end_check": "maybe"}]):
+            set_meta(out, windows=windows, finished_utc=None)
+            self.host.clear()
+            self.assertEqual(self.run_profile("saturated", out, [A], resume=True), 2, windows)
+            self.assertEqual(self.host.calls, [])
+
+    def test_interrupted_window(self):
+        # N3: an invocation killed after its window, whose stress died while its rows ran, leaves no sign of it,
+        # and the resume's own load passes its check; the killed window's rows are unverified, so it exits 1
+        self.host.results.update({A: GOOD, B: ("FAILURE", ID + "\n" + BUILD_ERROR, {})})
+        self.host.kill_stress_on = {A}
+        out = self.out("sat")
+        self.killed_after_window("saturated", out, [A, B])
+        self.assertFalse(self.host.stress)
+        self.host.kill_stress_on, self.host.results[B] = set(), GOOD
+        self.assertEqual(self.run_profile("saturated", out, [A, B], resume=True), 1)
+        windows = meta_of(out)["windows"]
+        self.assertEqual(meta_of(out)["load_problems"],    # B was LOST, so it ran again: A is the unverified row
+                         [f"load unverified for 1 rows run by an interrupted window ({windows[0]['stamp']})"])
+        self.assertEqual([(sorted(w["rows"]), w["end_check"], w["load_problems"]) for w in windows],
+                         [([A, B], "unverified", []), ([B], "done", [])])
+        self.assertEqual({t: r.state for t, r in proof.read_verdicts(out).items()}, {A: "SUCCESS", B: "SUCCESS"})
+
+    def test_window_record_first(self):
+        # N3: a row is in its window's record before it is in verdicts.tsv, so whenever a SIGKILL lands, no
+        # verdict is outside the record of a window
+        self.host.results.update({A: GOOD, B: GOOD, C: GOOD})
+        out, real, states = self.out("q"), proof._write_atomic, []
+
+        def write_then_check(path, text):
+            real(path, text)
+            if os.path.exists(os.path.join(out, "verdicts.tsv")) and os.path.exists(os.path.join(out, "run.json")):
+                states.append(set(proof.read_verdicts(out)) <= {t for w in meta_of(out)["windows"] for t in w["rows"]})
+
+        with mock.patch.object(proof, "_write_atomic", write_then_check):
+            self.assertEqual(self.run_profile("quiet", out, [A, B, C]), 0)
+        self.assertEqual(sorted(proof.read_verdicts(out)), [A, C, B])
+        self.assertGreater(len(states), 6)
+        self.assertTrue(all(states), states)
+
+    def test_noop_resume_busy(self):
+        # N4: a no-op resume finishes nothing while another run uses the replica: exit 2, no command, and the
+        # stress running there (here the killed invocation's, as another run's would be) is left alone
+        self.host.results[A] = GOOD
+        out = self.out("sat")
+        self.killed_after_window("saturated", out, [A])
+        self.api.status_default = {"running_count": 1, "repo_exists": True}
+        self.host.clear()
+        self.assertEqual(self.run_profile("saturated", out, [A], resume=True), 2)
+        self.assertEqual(self.host.calls, [])
+        self.assertTrue(self.host.stress)
+        self.assertEqual((meta_of(out)["finished_utc"], meta_of(out)["windows"][0]["end_check"]), (None, None))
+        self.api.status_default = {"running_count": 0, "repo_exists": True}
+        self.assertEqual(self.run_profile("saturated", out, [A], resume=True), 1)
+        self.assertFalse(self.host.stress)
 
     def test_load_problems_persist(self):
         # A1 Important 2: a load problem found by one invocation is kept by the next

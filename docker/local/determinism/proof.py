@@ -19,9 +19,14 @@ proof.py run --profile P --commit SHA --ref REF --out DIR [--tests-from FILE] [-
     usable SITL slots; applies the profile's load and checks that it is
     there; then runs each test as its own batch, at most the profile's
     concurrency at a time, fetches it and records its row. FILE holds one
-    full test name per line. --resume continues DIR on the same image: it
-    runs only the tests with no row or a LOST row, never a verdict; with none
-    left, it reruns the end checks of a run that never finished them.
+    full test name per line. Each invocation that runs rows (a window)
+    records them in run.json, and its end check (the load checked as still
+    applied, then removed) once that has run; an end check is never
+    repeated. The rows of a window that died before its end check have
+    unverified load, a load problem. --resume continues DIR on the same
+    image: it runs only the tests with no row or a LOST row, never a
+    verdict; with none left, it finishes a run that never finished, once the
+    replica is idle, removing the load a window that died left.
     The exit, a resume's included, is what DIR/run.json records: 0 when every
     row is SUCCESS, FAILURE or ERROR, the run finished (finished_utc) and it
     recorded no load problem (and, for hostile, no plant violation); 1
@@ -57,8 +62,11 @@ Run directory (compare.py's layout, H39):
   DIR/run.json      label, profile, commit, ref, api, container, image_id,
                     manifest_sha256 (H40), aslr, warmup {batch, state},
                     concurrency, stress, cpus, load_problems (every
-                    invocation's, merged), started_utc, finished_utc, tests;
-                    hostile adds plant_violations
+                    invocation's, merged), started_utc, finished_utc, tests,
+                    windows (each window's stamp, rows, end_check: null until
+                    it has run, then "done", or "unverified" once a later
+                    invocation found it never ran, and the load_problems it
+                    found); hostile adds plant_violations
   DIR/verdicts.tsv  test, state, batch, test_id, wall_s
   DIR/tests/<Family>.<Test>/  the row's fetched test (test.log, dataflash/)
   DIR/raw/<batch>/  each batch as fetched; its test moves to DIR/tests/,
@@ -452,9 +460,8 @@ def _run_identity(p):
     return identity
 
 
-def _check_replica(p):
-    '''The profile's replica is ready (J11) and idle, has no CPU quota and no
-    stress running, and randomizes address spaces (H41).'''
+def _check_idle(p):
+    '''The profile's replica is ready (J11) and runs no test.'''
     try:
         replica.wait_ready(p.api)
         running = _status(p.api).get("running_count")
@@ -462,6 +469,12 @@ def _check_replica(p):
         raise Refused(f"{p.api}: {e}") from None
     if running != 0:
         raise Refused(f"{p.api}: running_count {running}: the replica is not idle")
+
+
+def _check_replica(p):
+    '''The profile's replica is ready (J11) and idle, has no CPU quota and no
+    stress running, and randomizes address spaces (H41).'''
+    _check_idle(p)
     nano = _docker("inspect", "-f", "{{.HostConfig.NanoCpus}}", p.container)
     if nano != "0":
         raise Refused(f"{p.container}: a CPU quota is set (NanoCpus {nano}); run proof.py restore")
@@ -639,6 +652,11 @@ def _replica_row(p, commit, ref, out, test, batch):
     return row
 
 
+def _quota(p):
+    '''cpu.max under the profile's quota.'''
+    return f"{p.cpus * 100000} 100000"
+
+
 def _load(p):
     '''The profile's load, applied after the warm-up (H12).'''
     if p.stress:
@@ -666,7 +684,7 @@ def _verify_load(p):
                               f"{LOAD_CHECK_S} s after the stress started")
             time.sleep(LOAD_POLL_S)
     if p.cpus is not None:
-        want = f"{p.cpus * 100000} 100000"
+        want = _quota(p)
         got = _docker("exec", p.container, "cat", "/sys/fs/cgroup/cpu.max")
         if got != want:
             raise Refused(f"{p.container}: cpu.max reads {got!r} after docker update --cpus {p.cpus}, not {want!r}")
@@ -711,7 +729,9 @@ def _recreate(container):
 
 
 def _unload(p):
-    '''Remove the profile's load; returns what was wrong with it.'''
+    '''Remove the profile's load; returns what was wrong with it: a stress
+    not running, or running without the profile's, and a quota that was not
+    in place before the recreate (O1) or is left after it.'''
     problems = []
     rc = _run([DOCKER, "exec", p.container, "pkill", "-f", STRESS_TAG]).returncode
     if p.stress and rc != 0:
@@ -721,6 +741,11 @@ def _unload(p):
     elif rc not in (0, 1):
         problems.append(f"{p.container}: pkill -f {STRESS_TAG}: exit {rc}")
     if p.cpus is not None:
+        proc = _run([DOCKER, "exec", p.container, "cat", "/sys/fs/cgroup/cpu.max"])
+        got, rc = proc.stdout.strip(), proc.returncode
+        if rc != 0 or got != _quota(p):
+            problems.append(f"{p.container}: the quota was not in place at the end of the run "
+                            f"(cpu.max {got!r}{f', exit {rc}' if rc else ''})")
         problems += _recreate(p.container)
     return problems
 
@@ -770,6 +795,11 @@ def _open_run(out, meta, resume):
         value = old.get(key) if isinstance(old, dict) else None
         if value != meta[key]:
             raise Refused(f"cannot resume {out}: its {key} is {value!r}, not {meta[key]!r}")
+    windows = old.get("windows")
+    if not isinstance(windows, list) or not all(
+            isinstance(w, dict) and isinstance(w.get("stamp"), str) and isinstance(w.get("rows"), list)
+            and w.get("end_check") in (None, "done", "unverified") for w in windows):
+        raise Refused(f"cannot resume {out}: run.json has no valid windows record")
     return old, done
 
 
@@ -806,6 +836,37 @@ def _record_load(out, meta, problems):
     _write_meta(out, meta)
 
 
+def _note_interrupted(out, meta, done):
+    '''A window whose end check never ran (its invocation died first) leaves
+    the load of its rows unverified (N3): a load problem when any of them is
+    a verdict (a LOST row runs again). It is marked "unverified", so it is
+    counted once. Returns whether there was one.'''
+    problems, found = [], False
+    for window in meta["windows"]:
+        if window["end_check"] is None:
+            found, window["end_check"] = True, "unverified"
+            rows = [test for test in window["rows"] if test in done and done[test].state != "LOST"]
+            if rows:
+                problems.append(f"load unverified for {len(rows)} rows run by an interrupted window ({window['stamp']})")
+    if found:
+        _record_load(out, meta, problems)
+    return found
+
+
+def _end_window(p, out, meta, window, loaded):
+    '''The end of an invocation, its window run to the end or stopped early:
+    the load removed and, once the invocation has a window, the end check
+    recorded as done with its problems (N2), in the window and the run's
+    load_problems. Without a window no row ran, so they are only printed.'''
+    problems = _unload(p) if loaded else []
+    if window is None:
+        for problem in problems:
+            print(f"proof.py: {problem}", file=sys.stderr)
+        return
+    window.update(end_check="done", load_problems=problems)
+    _record_load(out, meta, problems)
+
+
 def _finish(p, out, meta):
     '''The end checks after the last row (for hostile, the plant check), then
     finished_utc.'''
@@ -828,7 +889,7 @@ def run_profile(profile: str, commit: str, ref: str, out: str, tests: list[str],
             "label": label, "profile": p.name, "commit": commit, "ref": ref, "api": p.api,
             "container": p.container, "image_id": None, "manifest_sha256": None, "aslr": None,
             "warmup": None, "concurrency": p.concurrency, "stress": p.stress, "cpus": p.cpus,
-            "load_problems": [], "started_utc": _utc(), "finished_utc": None, "tests": tests}, resume)
+            "load_problems": [], "started_utc": _utc(), "finished_utc": None, "tests": tests, "windows": []}, resume)
     except Refused as e:
         print(f"proof.py: {e}", file=sys.stderr)
         return 2
@@ -837,11 +898,18 @@ def run_profile(profile: str, commit: str, ref: str, out: str, tests: list[str],
     if not todo:
         print(f"proof.py: {out}: every test has a verdict", file=sys.stderr)
         if not meta.get("finished_utc"):
-            # the invocation that ran the last rows stopped before its end checks: run them now
-            _record_load(out, meta, _unload(p))
+            # the invocation that ran the last rows stopped before finished_utc (N2-N4)
+            try:
+                _check_idle(p)
+            except Refused as e:
+                print(f"proof.py: {e}", file=sys.stderr)
+                return 2
+            if _note_interrupted(out, meta, done):
+                for problem in _unload(p):     # what that window left; its rows are unverified already
+                    print(f"proof.py: {problem}", file=sys.stderr)
             _finish(p, out, meta)
         return _run_exit(p, meta, done)
-    awake, loaded, window = None, False, False
+    awake, loaded, window = None, False, None
     try:
         try:
             awake = _keep_awake()
@@ -850,6 +918,7 @@ def run_profile(profile: str, commit: str, ref: str, out: str, tests: list[str],
             if resume and (meta["image_id"], meta["manifest_sha256"]) != identity:
                 raise Refused(f"cannot resume {out}: the run's image is {meta['image_id']} with manifest "
                               f"{meta['manifest_sha256']}, the replica's {identity[0]} with {identity[1]} (H40)")
+            _note_interrupted(out, meta, done)
             if p.name == HOSTILE and not resume:
                 _docker("exec", p.container, "sh", "-c", PLANT_CLEAR)
             stamp = _stamp()
@@ -867,7 +936,8 @@ def run_profile(profile: str, commit: str, ref: str, out: str, tests: list[str],
         except Refused as e:
             print(f"proof.py: {e}", file=sys.stderr)
             return 2
-        window = True
+        window = {"stamp": stamp, "rows": [], "end_check": None, "load_problems": []}
+        meta["windows"].append(window)
         meta["finished_utc"] = None
         _write_meta(out, meta)
         number = {test: n for n, test in enumerate(tests, 1)}
@@ -881,6 +951,8 @@ def run_profile(profile: str, commit: str, ref: str, out: str, tests: list[str],
             else:
                 row = _othercpu_row(p, commit, out, test, number[test])
             with lock:
+                window["rows"].append(test)     # before its verdict: a verdict is never outside its window
+                _write_meta(out, meta)
                 done[test] = row
                 write_verdicts(out, list(done.values()))
             print(f"{test}\t{row.state}", flush=True)
@@ -888,15 +960,12 @@ def run_profile(profile: str, commit: str, ref: str, out: str, tests: list[str],
 
         run_window(todo, p.concurrency, run_one)
     finally:
-        problems = _unload(p) if loaded else []
-        if window:      # only an invocation that ran rows records its load problems
-            _record_load(out, meta, problems)
-        else:
-            for problem in problems:
-                print(f"proof.py: {problem}", file=sys.stderr)
-        if awake is not None:
-            awake.terminate()
-            awake.wait()
+        try:
+            _end_window(p, out, meta, window, loaded)
+        finally:
+            if awake is not None:
+                awake.terminate()
+                awake.wait()
     _finish(p, out, meta)
     return _run_exit(p, meta, done)
 

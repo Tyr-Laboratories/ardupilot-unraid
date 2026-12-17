@@ -336,7 +336,7 @@ harshest profiles. Their unit tests run with the rest (see Tests, above).
 
 | Path | Holds |
 |---|---|
-| `run.json` | `label`, `profile`, `commit`, `ref`, `api`, `container`, `image_id`, `manifest_sha256`, `aslr`, `warmup`, `concurrency`, `stress`, `cpus`, `load_problems`, `started_utc`, `finished_utc`, `tests`; the hostile profile adds `plant_violations` |
+| `run.json` | `label`, `profile`, `commit`, `ref`, `api`, `container`, `image_id`, `manifest_sha256`, `aslr`, `warmup`, `concurrency`, `stress`, `cpus`, `load_problems`, `started_utc`, `finished_utc`, `tests`, `windows`; the hostile profile adds `plant_violations` |
 | `verdicts.tsv` | `test`, `state`, `batch`, `test_id`, `wall_s`: one row per test |
 | `tests/<Family>.<Test>/` | the row's test: `test.log` and `dataflash/*.BIN` (othercpu adds `rc`, `native-sitl.txt` and `wrapped-sitl.txt`) |
 | `raw/<batch>/` | each batch as fetched; its test moves to `tests/`, except the warm-up's |
@@ -351,8 +351,14 @@ harshest profiles. Their unit tests run with the rest (see Tests, above).
   `test.Plane.GetCapabilities`, which built the commit before any load (H12).
   It is delivered, but never a row.
 - `load_problems` lists what the end checks of every invocation that ran rows
-  found wrong with its load (a stress that was not running, a quota left in
-  place), merged across invocations, never replaced.
+  found wrong with its load (a stress that was not running, a quota that was
+  not in place at the end or is left after it), and the unverified load of an
+  interrupted window, merged across invocations, never replaced.
+- `windows` holds each invocation that ran rows: its `stamp`, its `rows`, and
+  its `end_check`, null until its end check has run, then `done` with the
+  `load_problems` it found. An end check is never repeated. A window whose
+  invocation died before its end check is marked `unverified` by the next
+  invocation, and the load of its rows that are verdicts is a load problem.
 - `finished_utc` is set once the end checks ran; until then the run is
   unfinished.
 - `plant_violations` (hostile) is every marker the plant check found that is
@@ -392,9 +398,9 @@ proof.py desktop RUN_DIR DEST --lane TEXT
     precondition failed. 3: the run stopped early (fix the cause, then
     `--resume`).
   - `--resume` continues `DIR` on the same image: only the tests with no row
-    or a LOST row run, never a verdict. With none left it runs nothing on the
-    replica, except the end checks of a run that never finished them (the
-    unload check and, for hostile, the plant check).
+    or a LOST row run, never a verdict. With none left it finishes a run that
+    never finished, once the replica is idle (else exit 2): it removes the
+    load a window that died left and, for hostile, reruns the plant check.
   - Deliver every run that exits 0 or 1, since a LOST row is evidence too (J8):
     `...; r=$?; [ $r -le 1 ] && python3 $DET/proof.py desktop ...`.
 - `restore` stops the stress and removes a CPU quota left on `ap-build-local`
