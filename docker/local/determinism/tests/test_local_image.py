@@ -17,6 +17,7 @@ LOCAL = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__
 GITCONFIG = "/etc/ardupilot/gitconfig"
 ROOT_FILE = "/etc/passwd"       # a regular file of root's, here and in the image
 IMAGE = "ap-build-local:latest"
+SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 # git named as a command, by absolute path (/usr/bin/git) or as git-<command> (git-config) too; not .git,
 # ardupilot.git, ap_git, gitconfig or github
 GIT = re.compile(r"(?<![\w.-])git(?![\w.])")
@@ -122,7 +123,7 @@ class LocalImageTest(unittest.TestCase):
         run = f"sh /usr/local/sbin/gitconfig-check.sh {GITCONFIG}\n"
         self.assertIn(run, entrypoint)
         commands = [line for line in entrypoint.splitlines() if line.strip() and not line.lstrip().startswith("#")]
-        self.assertEqual(commands[:2], ["set -e", run.strip()])
+        self.assertEqual(commands[:4], ["set -e", f"PATH={SYSTEM_PATH}", "export PATH", run.strip()])
         self.assertLess(1, next(n for n, line in enumerate(commands) if GIT.search(line)))
         self.assertIn("COPY docker/local/gitconfig-check.sh /usr/local/sbin/\n", read(os.path.join(LOCAL, "Dockerfile")))
 
@@ -256,6 +257,24 @@ class LocalImageTest(unittest.TestCase):
             n, shell, service = line.split()
             verdicts[list(cases)[int(n)]] = (shell == "0", service == "0")
         self.assertEqual(verdicts, {name: (ok, ok) for name, (_, ok) in cases.items()}, proc.stderr)
+
+    def test_entrypoint_path(self):
+        # WP8 hostile fix, final round: the entrypoint's tools resolve from the system's own directories, whatever PATH
+        # the container is started with. Run as the image runs it, as root, with PATH starting at a directory of
+        # planted tools that it and its check use, none of them runs and it starts. Its git config is made here as
+        # root's 0644 file, as the image has it. No /host/extpos is mounted, so it seeds nothing and runs no git
+        script = ("mkdir -p /etc/ardupilot /tmp/planted\n"
+                  "printf '[protocol \"file\"]\\n\\tallow = always\\n' > /etc/ardupilot/gitconfig\n"
+                  "chmod 644 /etc/ardupilot/gitconfig\n"
+                  "for tool in find gosu id dirname git; do\n"
+                  "    printf '#!/bin/sh\\necho %s >> /tmp/planted-ran\\n' $tool > /tmp/planted/$tool\n"
+                  "    chmod 755 /tmp/planted/$tool\n"
+                  "done\n"
+                  "PATH=/tmp/planted:$PATH sh /entrypoint.sh echo started\n"
+                  "echo \"planted tools run: $(cat /tmp/planted-ran 2>/dev/null | tr '\\n' ' ')\"\n")
+        proc = in_image(script, "root", f"{os.path.join(LOCAL, 'entrypoint.sh')}:/entrypoint.sh:ro",
+                        f"{os.path.join(LOCAL, 'gitconfig-check.sh')}:/usr/local/sbin/gitconfig-check.sh:ro")
+        self.assertEqual(proc.stdout.splitlines(), ["started", "planted tools run: "], proc.stderr)
 
     def test_service_has_no_user_site(self):
         # WP8 hostile fix, follow-up: the service runs with PYTHONNOUSERSITE=1, so neither its own Python nor a

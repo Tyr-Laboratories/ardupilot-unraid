@@ -33,15 +33,19 @@ and to list the test suites) in a fixed environment, `_clean_env` in
 `docker/autotest/app.py`. It is the default for every process the service
 starts: a call keeps the service's own environment only when it says why (git
 on the shared repo itself, sudo mount and umount, and a test's own process,
-whose `autotest.py` re-executes in the harness's environment). Its `HOME` is
-`/data/autotest-workdir/clean-home`, an empty directory that only the service
-can write (mode 0500), with `PYTHONNOUSERSITE=1`, and nothing comes from the
-service's own environment. So no file in the service user's home, such as a
-`~/.pymavlink/mavextra.py` (which pymavlink loads), and no user site-packages
-reach a build. Git there reads the RT-150 mappings from the image's
-`/etc/ardupilot/gitconfig`, which the service user's global config includes
-too. Git on the shared repo, and every git the entrypoint runs (as the service
-user, never as root), reads that file as its system config as well
+whose `autotest.py` re-executes in the harness's environment). The service's
+own git and sudo keep it with the image's own PATH,
+`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, so neither
+resolves through the shared repo's `Tools/autotest`, first on the service's
+PATH; the entrypoint sets the same PATH for itself. The clean environment's
+`HOME` is `/data/autotest-workdir/clean-home`, an empty directory that only the
+service can write (mode 0500), with `PYTHONNOUSERSITE=1`, and nothing comes
+from the service's own environment. So no file in the service user's home, such
+as a `~/.pymavlink/mavextra.py` (which pymavlink loads), and no user
+site-packages reach a build. Git there reads the RT-150 mappings from the
+image's `/etc/ardupilot/gitconfig`, which the service user's global config
+includes too. Git on the shared repo, and every git the entrypoint runs (as the
+service user, never as root), reads that file as its system config as well
 (`GIT_CONFIG_SYSTEM`; the image has no `/etc/gitconfig`). Every git they start
 inherits it, submodule recursion included, as git-submodule clears only git's
 local-env-vars, so for them the mappings do not hang on the service user's

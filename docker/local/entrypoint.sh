@@ -8,6 +8,10 @@
 # After seeding, the service's ensure_repo() finds waf + modules/mavlink and
 # skips its GitHub clone.
 set -e
+# The image's own tool directories, whatever PATH the container was started
+# with: nothing the entrypoint runs resolves through a checkout (WP8 hostile fix)
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 # WP8 hostile fix: no git without RT-150's URL rewrites (gitconfig-check.sh)
 sh /usr/local/sbin/gitconfig-check.sh /etc/ardupilot/gitconfig
 

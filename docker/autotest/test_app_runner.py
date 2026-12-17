@@ -991,8 +991,34 @@ class TestRunner(unittest.TestCase):
                 self.assertEqual(asyncio.run(app.run_cmd(["true"], keep_env=app.SUDO_MOUNT)), (0, ""))
         self.set_app("CLEAN_GITCONFIG", ROOT_EMPTY_GITCONFIG)
         self.assertEqual(asyncio.run(app.run_cmd(["true"], keep_env=app.SHARED_REPO_GIT)), (0, ""))
-        git = dict(os.environ, GIT_CONFIG_SYSTEM=ROOT_EMPTY_GITCONFIG)
-        self.assertEqual(started, [(["true"], None)] * 3 + [(["true"], git)])
+        sudo = dict(os.environ, PATH=app.SYSTEM_PATH)
+        git = dict(sudo, GIT_CONFIG_SYSTEM=ROOT_EMPTY_GITCONFIG)
+        self.assertEqual(started, [(["true"], sudo)] * 3 + [(["true"], git)])
+
+    def test_service_tools_resolve_from_the_system(self):
+        '''git on the shared repo and sudo mount run from the system's own
+        directories, never through the shared repo's Tools/autotest, which
+        comes first on the service's PATH: a `git` and a `sudo` planted first
+        on it are not run, by run_cmd or by the clean-up's subprocess.run
+        (WP8 hostile fix, final round).'''
+        tmp = self.tmpdir()
+        planted, marker = tmp / "Tools" / "autotest", tmp / "planted-ran"
+        planted.mkdir(parents=True)
+        for name in ("git", "sudo"):
+            (planted / name).write_text(f"#!/bin/sh\necho {name} >> {marker}\n")
+            (planted / name).chmod(0o755)
+        self.set_app("CLEAN_GITCONFIG", ROOT_EMPTY_GITCONFIG)
+        environment = mock.patch.dict(os.environ, {"PATH": f"{planted}:{os.environ['PATH']}"})
+        environment.start()
+        self.addCleanup(environment.stop)
+        rc, git = asyncio.run(app.run_cmd(["git", "--version"], keep_env=app.SHARED_REPO_GIT))
+        rc, sudo = asyncio.run(app.run_cmd(["sudo", "-V"], keep_env=app.SUDO_MOUNT))
+        cleanup = subprocess.run(["sudo", "-V"], env=app._spawn_env(app.SUDO_MOUNT), capture_output=True, text=True)
+        self.assertEqual(self.markers(marker), "")
+        # run_cmd merges stderr, where sudo warns first when the container's hostname does not resolve
+        self.assertTrue(git.startswith("git version "), git)
+        self.assertIn("\nSudo version ", "\n" + sudo)
+        self.assertTrue(cleanup.stdout.startswith("Sudo version "), cleanup.stdout)
 
     def test_shared_repo_git_loads_gitconfig(self):
         '''git on the shared repo reads the git config with RT-150's URL

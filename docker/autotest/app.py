@@ -134,6 +134,10 @@ CLEAN_GITCONFIG = "/etc/ardupilot/gitconfig"
 SHARED_REPO_GIT = ("git on the shared repo itself: fetching and resolving refs use the service's remotes and "
                    "credentials, and run none of the repository's code")
 SUDO_MOUNT = "sudo mount or umount: sudo resets the environment itself, and neither runs the repository's code"
+# The image's own tool directories (the harness's FIXED_PATH too): the PATH of the clean environment and of the
+# service's own git and sudo, which keep the rest of its environment. The service's PATH starts with the shared
+# repo's Tools/autotest, a checkout, where a git or sudo must never resolve
+SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 # Cache of failed build keys to avoid retrying broken builds.
 # Cleared on container restart. Key -> error message.
@@ -495,7 +499,7 @@ def _clean_env() -> dict[str, str]:
     which submodule recursion keeps: it is not one of git's local-env-vars,
     which git-submodule clears."""
     return {
-        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "PATH": SYSTEM_PATH,
         "HOME": str(CLEAN_HOME),
         "PYTHONNOUSERSITE": "1",
         "LANG": "C.UTF-8",
@@ -563,8 +567,11 @@ def _check_clean_gitconfig():
 def _spawn_env(keep_env: str | None) -> dict[str, str] | None:
     """The environment of a process the service starts: _clean_env(), once
     its HOME is made (or found) empty and its git config is root's file,
-    unless keep_env says why the process keeps the service's own (None:
-    inherited). Git on the shared repo keeps it, starts only on the same git
+    unless keep_env says why the process keeps the service's own, with
+    SYSTEM_PATH as its PATH: Python finds the program to start on the PATH of
+    the environment it is given, and git and sudo find theirs on it too, so
+    none resolves through the shared repo's Tools/autotest, first on the
+    service's PATH. Git on the shared repo keeps it, starts only on the same git
     config check, and reads that file as its system config
     (GIT_CONFIG_SYSTEM; the image has no /etc/gitconfig for it to replace,
     and GIT_CONFIG_NOSYSTEM is dropped). Every git it starts inherits that,
@@ -576,9 +583,9 @@ def _spawn_env(keep_env: str | None) -> dict[str, str] | None:
     if keep_env == SHARED_REPO_GIT:
         _check_clean_gitconfig()
         env = {name: value for name, value in os.environ.items() if name != "GIT_CONFIG_NOSYSTEM"}
-        return dict(env, GIT_CONFIG_SYSTEM=CLEAN_GITCONFIG)
+        return dict(env, PATH=SYSTEM_PATH, GIT_CONFIG_SYSTEM=CLEAN_GITCONFIG)
     if keep_env:
-        return None
+        return dict(os.environ, PATH=SYSTEM_PATH)
     _make_clean_home()
     _check_clean_gitconfig()
     return _clean_env()
