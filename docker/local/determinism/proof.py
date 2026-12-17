@@ -29,7 +29,9 @@ proof.py run --profile P --commit SHA --ref REF --out DIR [--tests-from FILE] [-
     image, refusing a malformed windows record: it runs only the tests with
     no row or a LOST row, never a verdict; with none left, it finishes a run
     that never finished, once the replica is idle, removing the load a
-    window that died left.
+    window that died left. A resume's window write clears finished_utc; one
+    that ends before its first batch, its window no longer pending, puts it
+    back.
     The exit, a resume's included, is what DIR/run.json records: 0 when every
     row is SUCCESS, FAILURE or ERROR, the run finished (finished_utc) and it
     recorded no load problem (and, for hostile, no plant violation); 1
@@ -43,8 +45,8 @@ proof.py desktop RUN_DIR DEST --lane TEXT
     Delivers a finished run (RT-37, H4): DEST/GREEN|RED/<Family>.<Test>.{BIN,txt},
     its warm-up in DEST/WARMUP/ (J9), and the lane, with the run's recorded
     load problems, appended to dirname(DEST)/README.md. Exit 2, with nothing
-    written, when the run has not finished or its run.json or verdicts cannot
-    be read.
+    written, when the run has not finished (a window still pending included)
+    or its run.json, windows record or verdicts cannot be read.
 
 Profiles: quiet runs 4 tests at a time; saturated 16, plus one busy loop per
 CPU inside the container (E2); throttled 16, with the container held to 2
@@ -363,7 +365,9 @@ def tests_to_run(tests: list[str], done: dict[str, Row]) -> list[str]:
 
 def _deliverable(run_dir):
     '''(rows, run.json) of a run that may be delivered. Refused, before
-    anything is written, unless both read and the run finished.'''
+    anything is written, unless both read and the run finished: finished_utc
+    set, a valid windows record, and no window still pending, its end check
+    or (hostile) its plant reading not yet recorded (F3).'''
     try:
         rows = read_verdicts(run_dir)
         meta = _read_json(os.path.join(run_dir, "run.json"))
@@ -373,6 +377,13 @@ def _deliverable(run_dir):
         raise Refused(f"cannot deliver {run_dir}: run.json is not a JSON object")
     if not meta.get("finished_utc"):
         raise Refused(f"cannot deliver {run_dir}: it has not finished (no finished_utc in run.json); --resume it")
+    windows = meta.get("windows")
+    if not _windows_ok(windows, meta.get("tests") or [], meta.get("profile") == HOSTILE):
+        raise Refused(f"cannot deliver {run_dir}: run.json has no valid windows record")
+    pending = sum(1 for w in windows if w["end_check"] is None or ("plants" in w and w["plants"] is None))
+    if pending:
+        raise Refused(f"cannot deliver {run_dir}: it has not finished ({pending} window(s) in run.json still pending); "
+                      f"--resume it")
     warmup = meta.get("warmup")
     if warmup is not None and not (isinstance(warmup, dict) and isinstance(warmup.get("state"), str)
                                    and LABEL.fullmatch(str(warmup.get("batch", "")))):
@@ -932,13 +943,15 @@ def _note_interrupted(out, meta, done):
     return found
 
 
-def _end_window(p, out, meta, window, loaded):
+def _end_window(p, out, meta, window, loaded, finished=None):
     '''The end of an invocation, its window run to the end or stopped early:
     a hostile window's plant markers read first (N1); then the load removed
     and, once the invocation's window is in run.json, the end check recorded
     as done (N2), with its problems in the window and the run's
     load_problems when the window started a batch under that load. Otherwise
-    no row ran under it, so they are only printed.'''
+    no row ran under it, so they are only printed; and a resume of a
+    finished run (finished, its finished_utc) whose window started no batch
+    and is no longer pending leaves the run finished as it found it (F3).'''
     try:
         if window is not None and p.name == HOSTILE:
             _plant_check(p, out, meta)
@@ -949,6 +962,8 @@ def _end_window(p, out, meta, window, loaded):
             print(f"proof.py: {problem}", file=sys.stderr)
         if window is not None:
             window.update(end_check="done", load_problems=counted)
+            if finished and not window["rows"] and window.get("plants", "") is not None:
+                meta["finished_utc"] = finished
             _record_load(out, meta, counted)
 
 
@@ -996,7 +1011,7 @@ def run_profile(profile: str, commit: str, ref: str, out: str, tests: list[str],
                     print(f"proof.py: {problem}", file=sys.stderr)
             _finish(p, out, meta)
         return _run_exit(p, meta, done)
-    awake, loaded, window = None, False, None
+    awake, loaded, window, finished = None, False, None, None
     try:
         try:
             awake = _keep_awake()
@@ -1013,6 +1028,7 @@ def run_profile(profile: str, commit: str, ref: str, out: str, tests: list[str],
                       **({"plants": None} if p.name == HOSTILE else {})}
             meta["windows"].append(record)
             if resume:      # before the warm-up runs; a new run's is written once its warm-up has a verdict
+                finished, meta["finished_utc"] = meta["finished_utc"], None     # pending: not finished (F3)
                 _write_meta(out, meta)
                 window = record
             os.makedirs(os.path.join(out, "tests"), exist_ok=True)
@@ -1030,8 +1046,6 @@ def run_profile(profile: str, commit: str, ref: str, out: str, tests: list[str],
         except Refused as e:
             print(f"proof.py: {e}", file=sys.stderr)
             return 2
-        meta["finished_utc"] = None
-        _write_meta(out, meta)
         number = {test: n for n, test in enumerate(tests, 1)}
         lock = threading.Lock()
 
@@ -1054,7 +1068,7 @@ def run_profile(profile: str, commit: str, ref: str, out: str, tests: list[str],
         run_window(todo, p.concurrency, run_one)
     finally:
         try:
-            _end_window(p, out, meta, window, loaded)
+            _end_window(p, out, meta, window, loaded, finished)
         finally:
             if awake is not None:
                 awake.terminate()

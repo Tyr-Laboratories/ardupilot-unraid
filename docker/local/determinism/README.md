@@ -420,7 +420,10 @@ proof.py desktop RUN_DIR DEST --lane TEXT
     or a LOST row run, never a verdict. With none left it finishes a run that
     never finished, once the replica is idle (else exit 2): it removes the
     load a window that died left and, for hostile, reads the plant markers
-    that window never stored.
+    that window never stored. A resume clears `finished_utc` in the write
+    that records its window, so a run is never finished while that window
+    is pending; one that ends before its first batch, its window no longer
+    pending, leaves the run as finished as it found it.
   - Deliver every run that exits 0 or 1, since a LOST row is evidence too (J8):
     `...; r=$?; [ $r -le 1 ] && python3 $DET/proof.py desktop ...`.
 - `restore` stops the stress and removes a CPU quota left on `ap-build-local`
@@ -429,7 +432,9 @@ proof.py desktop RUN_DIR DEST --lane TEXT
   the warm-up in `DEST/WARMUP/`, and the lane appended to
   `dirname(DEST)/README.md`, with the run's load problems and plant violations
   when it recorded any. It refuses (exit 2, one line, nothing written) a run
-  that has not finished or whose `run.json` or verdicts cannot be read.
+  that has not finished, a window still pending included (its end check or,
+  for hostile, its plant reading not yet recorded), or whose `run.json`,
+  windows record or verdicts cannot be read.
 
 | Profile | Runs on | At a time | What changes |
 |---|---|---|---|

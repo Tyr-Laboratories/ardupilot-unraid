@@ -459,9 +459,11 @@ class ProofTest(unittest.TestCase):
         # H4; thin, since test_replica's test_desktop pins the export rules
         run, desk = os.path.join(self.tmp, "run"), os.path.join(self.tmp, "desk")
         make_run(run, {A: ("SUCCESS", {"00000001.BIN": b"x"}, ID + "\n"), "test.Plane.B": ("FAILURE", {}, ID + "\n")})
-        # A1 Important 1 and minor c: a run that has not finished (no finished_utc), or whose run.json
-        # cannot be read, is refused: exit 2, one line, nothing written
-        for name, setup in (("unfinished", lambda: None), ("unreadable", lambda: write(os.path.join(run, "run.json"), b"{"))):
+        # A1 Important 1 and minor c: a run that has not finished (no finished_utc), one without a windows record
+        # (F3), or whose run.json cannot be read, is refused: exit 2, one line, nothing written
+        for name, setup in (("unfinished", lambda: None),
+                            ("no windows record", lambda: set_meta(run, finished_utc="2026-12-16T00:00:00Z")),
+                            ("unreadable", lambda: write(os.path.join(run, "run.json"), b"{"))):
             setup()
             err = io.StringIO()
             with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
@@ -469,7 +471,7 @@ class ProofTest(unittest.TestCase):
             self.assertEqual(len(err.getvalue().splitlines()), 1, name)
             self.assertFalse(os.path.exists(desk), name)
         make_run(run, {A: ("SUCCESS", {"00000001.BIN": b"x"}, ID + "\n"), "test.Plane.B": ("FAILURE", {}, ID + "\n")})
-        set_meta(run, finished_utc="2026-12-16T00:00:00Z")
+        set_meta(run, finished_utc="2026-12-16T00:00:00Z", windows=[])
         self.assertEqual(proof.desktop(run, os.path.join(desk, "lane1"), "smoke"), (1, 1))
         self.assertTrue(os.path.isfile(os.path.join(desk, "lane1", "GREEN", "Plane.A.BIN")))
         self.assertTrue(os.path.isfile(os.path.join(desk, "lane1", "RED", "Plane.B.txt")))
@@ -1241,6 +1243,63 @@ class RunTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(BreakOnce("pymavlink plant executed")):
             self.assertEqual(proof.main(argv(out) + ["--resume"]), 3)
         self.assertEqual((meta_of(out)["plant_violations"], meta_of(out)["windows"][0]["plants"]), ([planted_b], "read"))
+
+    def test_pending_window_not_delivered(self):
+        # F3, probe Q2: a resume killed in its warm-up (which planted) leaves its window pending. The run is not
+        # finished until a later invocation ends that window, so desktop refuses it (exit 2, one line, nothing
+        # written), and still does with finished_utc set by hand. The next resume records what that warm-up
+        # planted, and the delivered lane names it
+        argv = self.hostile_a_then_b()
+        self.host.results[B] = ("FAILURE", ID + "\n" + BUILD_ERROR, {})
+        out = self.out("q2")
+        self.assertEqual(self.main(argv(out)), 1)               # finished, B LOST
+        finished = meta_of(out)["finished_utc"]
+        warm = "['Tools/autotest/autotest.py', 'test.Plane.GetCapabilities']"
+        self.host.results[B], self.host.plants = GOOD, {WARM: warm + "\n"}
+        self.killed_after_window(HOSTILE_PROFILE, out, [A, B], after="_warmup", resume=True)
+        self.assertEqual([(w["rows"], w["end_check"], w["plants"]) for w in meta_of(out)["windows"]],
+                         [([A, B], "done", "read"), ([], None, None)])
+        self.assertIsNone(meta_of(out)["finished_utc"])
+        for name, setup in (("as killed", lambda: None), ("finished_utc set", lambda: set_meta(out, finished_utc=finished))):
+            with self.subTest(name):
+                setup()
+                err = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    self.assertEqual(proof.main(["desktop", out, self.out("desk/q2"), "--lane", "q2"]), 2)
+                self.assertEqual(len(err.getvalue().splitlines()), 1, err.getvalue())
+                self.assertIn("it has not finished", err.getvalue())
+                self.assertFalse(os.path.exists(self.out("desk")))
+        self.host.plants = {}
+        self.assertEqual(self.main(argv(out) + ["--resume"]), 1)
+        self.assertEqual(meta_of(out)["plant_violations"], [warm])
+        self.assertIn("plant violations: " + warm, self.lane(out, "q2"))
+
+    def test_refused_resume_stays_finished(self):
+        # F3: a resume refused before its first batch, its window then ended with its markers stored, leaves the
+        # run as it found it: finished, and deliverable
+        argv = self.hostile_a_then_b()
+        self.host.results[B] = ("FAILURE", ID + "\n" + BUILD_ERROR, {})
+        out = self.out("refused")
+        self.assertEqual(self.main(argv(out)), 1)
+        finished = meta_of(out)["finished_utc"]
+        self.host.results[WARM] = ("FAILURE", BUILD_ERROR, {})           # the resume's warm-up has no verdict
+        self.assertEqual(self.main(argv(out) + ["--resume"]), 2)
+        self.assertEqual(meta_of(out)["finished_utc"], finished)
+        self.assertEqual([(w["rows"], w["end_check"], w["plants"]) for w in meta_of(out)["windows"]],
+                         [([A, B], "done", "read"), ([], "done", "read")])
+        self.assertIn("GREEN 1, RED 1", self.lane(out, "refused"))
+        # but not when that window's reading fails: it stays pending, so the run stays unfinished
+        self.host.read_raises = OSError("docker exec of the plant read failed")
+        self.assertEqual(self.main(argv(out) + ["--resume"]), 2)
+        self.assertEqual((meta_of(out)["finished_utc"], meta_of(out)["windows"][2]["plants"]), (None, None))
+        # nor when the resume started a batch and then stopped early (exit 3): the run is unfinished until a
+        # resume ends a window that ran every test left
+        self.host.read_raises, self.host.results[WARM] = None, WARM_GOOD
+        out = self.out("stopped")
+        self.assertEqual(self.main(argv(out)), 1)                       # B is LOST
+        self.host.results[B], self.host.crash_on = GOOD, {B}
+        self.assertEqual(self.main(argv(out) + ["--resume"]), 3)
+        self.assertEqual((meta_of(out)["finished_utc"], meta_of(out)["windows"][1]["rows"]), (None, [B]))
 
     def test_plant_record_checked(self):
         # N1: a resumed hostile run.json needs its sentinel's name and a valid plants record for each window
