@@ -1,0 +1,67 @@
+# AP_FLAKE8_CLEAN
+'''
+Pins on the local replica's image (docker/local) that the determinism proof
+rests on, and its entrypoint's git config check. Runs with the rest of the
+determinism tests (README.md, "Tests").
+'''
+
+import os
+import re
+import stat
+import subprocess
+import tempfile
+import unittest
+
+LOCAL = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+GITCONFIG = "/etc/ardupilot/gitconfig"
+ROOT_FILE = "/etc/passwd"       # a regular file of root's, here and in the image
+
+
+def read(path):
+    with open(path, encoding="utf-8") as f:
+        return f.read()
+
+
+class LocalImageTest(unittest.TestCase):
+
+    def test_service_git_includes_gitconfig(self):
+        # WP8 hostile fix, follow-up: root writes RT-150's URL rewrites into GITCONFIG, and the service user's global
+        # git config includes it; git on the shared repo, which keeps the service's environment, gets them only so
+        dockerfile = read(os.path.join(LOCAL, "Dockerfile"))
+        self.assertIn(f"gosu ardupilot git config --global include.path {GITCONFIG}", dockerfile)
+        self.assertIn(f"git config --file {GITCONFIG} --add url.file:///nonexistent/blocked-by-RT-150/.insteadOf "
+                      "https://github.com/jack7169/", dockerfile)
+        self.assertNotIn(f"gosu ardupilot git config --file {GITCONFIG}", dockerfile)
+
+    def test_entrypoint_requires_root_gitconfig(self):
+        # WP8 hostile fix, follow-up: gitconfig-check.sh passes a regular file of root's, and refuses (exit 1, one line
+        # on stderr naming the file) a missing file, one of another user's, a link to root's file, and a directory of
+        # root's. The entrypoint runs it on GITCONFIG before anything else, so before its first git, and the image
+        # installs it there
+        found = os.lstat(ROOT_FILE)
+        self.assertTrue(stat.S_ISREG(found.st_mode) and found.st_uid == 0, ROOT_FILE)
+        check = os.path.join(LOCAL, "gitconfig-check.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            mine, link = os.path.join(tmp, "gitconfig"), os.path.join(tmp, "link")
+            open(mine, "w").close()
+            os.symlink(ROOT_FILE, link)
+            for name, path in (("missing", os.path.join(tmp, "missing")), ("another user's", mine),
+                               ("a link to root's", link), ("a directory of root's", "/")):
+                with self.subTest(name):
+                    proc = subprocess.run(["sh", check, path], capture_output=True, text=True)
+                    self.assertEqual((proc.returncode, proc.stdout), (1, ""))
+                    self.assertEqual(proc.stderr, f"[entrypoint] refusing to start: {path}, the git config with "
+                                                  f"RT-150's URL rewrites, is not a regular file of root's\n")
+            proc = subprocess.run(["sh", check, ROOT_FILE], capture_output=True, text=True)
+            self.assertEqual((proc.returncode, proc.stdout, proc.stderr), (0, "", ""))
+        entrypoint = read(os.path.join(LOCAL, "entrypoint.sh"))
+        run = f"sh /usr/local/sbin/gitconfig-check.sh {GITCONFIG}\n"
+        self.assertIn(run, entrypoint)
+        commands = [line for line in entrypoint.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+        self.assertEqual(commands[:2], ["set -e", run.strip()])
+        self.assertLess(1, next(n for n, line in enumerate(commands) if re.search(r"\bgit\b", line)))
+        self.assertIn("COPY docker/local/gitconfig-check.sh /usr/local/sbin/\n", read(os.path.join(LOCAL, "Dockerfile")))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -525,9 +525,12 @@ def _make_clean_home():
 
 
 def _check_clean_gitconfig():
-    """Require CLEAN_GITCONFIG to be a regular file of root's, not a link.
-    Git runs with a missing GIT_CONFIG_GLOBAL as if it were empty, so without
-    this check RT-150's URL rewrites could be lost without a word."""
+    """Require CLEAN_GITCONFIG to be a regular file of root's, not a link,
+    before any git the service runs: the clean environment's GIT_CONFIG_GLOBAL
+    names it, and the service user's global config includes it. Git runs with
+    a missing GIT_CONFIG_GLOBAL as if it were empty, and skips a missing
+    include, so without this check RT-150's URL rewrites could be lost without
+    a word."""
     try:
         found = os.lstat(CLEAN_GITCONFIG)
         why = None if stat.S_ISREG(found.st_mode) and found.st_uid == 0 else \
@@ -535,15 +538,18 @@ def _check_clean_gitconfig():
     except OSError as e:
         why = str(e)
     if why is not None:
-        raise UncleanEnvironment(f"{CLEAN_GITCONFIG}, the clean environment's git config (RT-150's URL rewrites), "
-                                 f"is not a regular file of root's: {why}")
+        raise UncleanEnvironment(f"{CLEAN_GITCONFIG}, the git config with RT-150's URL rewrites, is not a regular "
+                                 f"file of root's: {why}")
 
 
 def _spawn_env(keep_env: str | None) -> dict[str, str] | None:
     """The environment of a process the service starts: _clean_env(), once
     its HOME is made (or found) empty and its git config is root's file,
     unless keep_env says why the process keeps the service's own (None:
-    inherited)."""
+    inherited). Git on the shared repo keeps it, but starts only on the same
+    git config check: it gets RT-150's URL rewrites through the include."""
+    if keep_env == SHARED_REPO_GIT:
+        _check_clean_gitconfig()
     if keep_env:
         return None
     _make_clean_home()

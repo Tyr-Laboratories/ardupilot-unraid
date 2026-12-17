@@ -8,6 +8,8 @@
 # After seeding, the service's ensure_repo() finds waf + modules/mavlink and
 # skips its GitHub clone.
 set -e
+# WP8 hostile fix: no git without RT-150's URL rewrites (gitconfig-check.sh)
+sh /usr/local/sbin/gitconfig-check.sh /etc/ardupilot/gitconfig
 
 G=/data/shared-ardupilot
 H=/host/extpos

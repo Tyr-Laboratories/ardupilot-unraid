@@ -895,7 +895,7 @@ class TestRunner(unittest.TestCase):
                            ("a directory of root's", Path("/etc"))):
             with self.subTest(gitconfig=name):
                 self.set_app("CLEAN_GITCONFIG", str(path))
-                with self.assertRaisesRegex(Exception, "^" + re.escape(f"{path}, the clean environment's git config")):
+                with self.assertRaisesRegex(Exception, "^" + re.escape(f"{path}, the git config with RT-150's URL")):
                     asyncio.run(app.run_cmd(["true"]))
         self.set_app("CLEAN_GITCONFIG", ROOT_EMPTY_GITCONFIG)
         self.assertEqual(asyncio.run(app.run_cmd(["true"])), (0, ""))
@@ -922,8 +922,31 @@ class TestRunner(unittest.TestCase):
             self.run_tests("plane-1")
         test = app.tests["plane-1"]
         self.assertEqual(test["state"], "ERROR")
-        self.assertIn(f"\nUnexpected error: {tmp / 'missing'}, the clean environment's git config", test["log"])
+        self.assertIn(f"\nUnexpected error: {tmp / 'missing'}, the git config with RT-150's URL rewrites", test["log"])
         self.assertEqual(app._build_failures, {})
+
+    def test_shared_repo_git_needs_root_gitconfig(self):
+        '''git on the shared repo keeps the service's environment, and gets
+        RT-150's URL rewrites only through its global config's include of the
+        same root file; git skips a missing include without a word. So it
+        starts only on the clean environment's check: a missing git config,
+        the service user's, or a link to root's file is refused before
+        anything starts, and root's file is accepted. sudo mount and umount
+        run no git and are not checked (WP8 hostile fix, follow-up).'''
+        tmp = self.tmpdir()
+        mine, link = tmp / "gitconfig", tmp / "link"
+        mine.write_text("")
+        link.symlink_to(ROOT_EMPTY_GITCONFIG)
+        started = self.record_started()
+        for name, path in (("missing", tmp / "missing"), ("the service user's", mine), ("a link to root's", link)):
+            with self.subTest(gitconfig=name):
+                self.set_app("CLEAN_GITCONFIG", str(path))
+                with self.assertRaisesRegex(Exception, "^" + re.escape(f"{path}, the git config with RT-150's URL")):
+                    asyncio.run(app.run_cmd(["true"], keep_env=app.SHARED_REPO_GIT))
+                self.assertEqual(asyncio.run(app.run_cmd(["true"], keep_env=app.SUDO_MOUNT)), (0, ""))
+        self.set_app("CLEAN_GITCONFIG", ROOT_EMPTY_GITCONFIG)
+        self.assertEqual(asyncio.run(app.run_cmd(["true"], keep_env=app.SHARED_REPO_GIT)), (0, ""))
+        self.assertEqual(started, [(["true"], None)] * 4)       # three sudo stand-ins and root's git, nothing else
 
     def test_test_process_has_no_user_site(self):
         '''a test's own process starts with PYTHONNOUSERSITE=1: its Python

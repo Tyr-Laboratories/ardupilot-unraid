@@ -67,6 +67,7 @@ RUN git config --file /etc/ardupilot/gitconfig --add safe.directory '*' && \
     gosu ardupilot git config --global include.path /etc/ardupilot/gitconfig
 
 COPY docker/local/supervisord.conf /etc/ardupilot/supervisord.conf
+COPY docker/local/gitconfig-check.sh /usr/local/sbin/
 COPY docker/local/entrypoint.sh /entrypoint.sh
 COPY --chown=ardupilot:ardupilot docker/autotest/app.py /app/autotest/
 RUN chmod +x /entrypoint.sh && \
