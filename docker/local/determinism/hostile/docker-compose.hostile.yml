@@ -22,7 +22,7 @@ services:
     hostname: ap-build-hostile
     restart: "no"
     cap_add:
-      - SYS_ADMIN            # overlay mounts for per-test worktrees
+      - SYS_ADMIN            # overlay mounts and namespaces for per-test worktrees
     ports:
       - "127.0.0.1:8001:8000"
     ulimits:

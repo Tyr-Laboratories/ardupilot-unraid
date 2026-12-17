@@ -1,15 +1,20 @@
 # AP_FLAKE8_CLEAN
 '''
-Unit tests for the autotest service's test runner: the exit-code mapping and
-the clean-up of a test's processes however it ends (RT-174).
+Unit tests for the autotest service's test runner: the exit-code mapping, the
+clean-up of a test's processes however it ends (RT-174), and the test's copy
+at its build template's path, so that waf builds in it (WP8a).
 
 Run them from the repository root with the image's python3, which has the
-service's dependencies, under an init that reaps orphans:
+service's dependencies, as the service's user, under an init that reaps
+orphans, with the replica's SYS_ADMIN capability (for namespaces and overlay
+mounts) and /tmp on a tmpfs (an overlay's upper directory cannot be on the
+container's own overlay root):
 
-docker run --rm --init --entrypoint python3 -v "$PWD/docker/autotest:/t:ro" \
-    -w /t ap-build-local:latest -m unittest test_app_runner
+docker run --rm --init --cap-add SYS_ADMIN --user ardupilot --tmpfs /tmp:rw,exec,mode=1777 \
+    --entrypoint python3 -v "$PWD/docker/autotest:/t:ro" -w /t ap-build-local:latest -m unittest test_app_runner
 '''
 import asyncio
+import json
 import os
 import shutil
 import signal
@@ -20,6 +25,47 @@ import unittest
 from pathlib import Path
 
 import app
+
+COMMIT = "0" * 40
+LOCK = ".lock-waf_linux_build"
+
+# Stands in for a test that runs waf in its copy, as Plane.Replay does. Waf
+# reads its lock file, which records the build template's directory, accepts
+# it only if that directory is the working directory (waf compares inodes;
+# samefile is stricter), and then builds through the recorded path. Prints
+# what it saw.
+WAF_AUTOTEST = '''\
+import json
+import os
+import sys
+
+top_dir = open(".lock-waf_linux_build").read()
+configured = os.path.samefile(".", top_dir)
+if configured:
+    with open(os.path.join(top_dir, "build", "Replay"), "w") as f:
+        f.write(os.path.basename(os.getcwd()))
+print("SEEN " + json.dumps({"configured": configured, "cwd": os.getcwd(), "uid": os.getuid(), "gid": os.getgid(),
+                            "groups": os.getgroups(), "buildlogs": os.environ.get("BUILDLOGS")}))
+sys.exit(0 if configured else 1)
+'''
+# Two tests from one template at once: each writes its name into the build
+# directory through the template's recorded path, waits until both have, then
+# prints the names it sees there.
+SHARED_AUTOTEST = '''\
+import json
+import os
+import time
+
+top_dir = open(".lock-waf_linux_build").read()
+me = os.path.basename(os.getcwd())
+with open(os.path.join(top_dir, "build", me), "w") as f:
+    f.write(me)
+open(os.path.join(%(barrier)r, me), "w").close()
+deadline = time.monotonic() + 30
+while len(os.listdir(%(barrier)r)) < 2 and time.monotonic() < deadline:
+    time.sleep(0.05)
+print("SEEN " + json.dumps(sorted(os.listdir(os.path.join(top_dir, "build")))))
+'''
 
 # Stands in for Tools/autotest/autotest.py: starts a SITL stand-in in its own
 # session and off the runner's output pipe, as pexpect does (on a pty),
@@ -94,6 +140,48 @@ class TestRunner(unittest.TestCase):
         self.addCleanup(setattr, app, name, getattr(app, name))
         setattr(app, name, value)
 
+    def tmpdir(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        return tmp
+
+    def stub_service(self, tmp, template, copy):
+        '''no git, templates or builds: every test is built in template, and
+        copy(test_id, template) makes its copy; artifacts stay in place'''
+        def returning(value):
+            async def fake(*args, **kwargs):
+                return value
+            return fake
+
+        self.set_app("WORKTREES_DIR", tmp / "worktrees")
+        self.set_app("RESULTS_DIR", tmp / "results")
+        self.set_app("tests", {})
+        self.set_app("ensure_repo", returning(None))
+        self.set_app("commit_is_local", returning((True, COMMIT)))
+        self.set_app("get_or_create_template", returning(tmp))
+        self.set_app("get_or_create_build_template", returning(template))
+        self.set_app("create_test_copy", copy)
+        self.set_app("collect_artifacts", lambda *args: None)
+        self.set_app("cleanup_test_copy", lambda *args: None)
+
+    @staticmethod
+    def record(test_id):
+        '''register a submitted test, as submit_test does'''
+        app.tests[test_id] = {
+            "test_id": test_id, "batch_id": None, "vehicle": "Plane", "test": "test.Plane.Fake",
+            "remote": "tyr-laboratories", "ref": "main", "commit": COMMIT,
+            "waf_configure_args": [], "waf_build_args": [], "state": "PENDING",
+            "created_at": time.time(), "finished_at": None, "log": "", "_log_flushed_len": 0,
+            "task": None, "process": None, "worktree": None}
+
+    @staticmethod
+    def run_tests(*test_ids):
+        '''run_test_async for each test id at once'''
+        async def run():
+            await asyncio.gather(*(app.run_test_async(t, "Plane", "test.Plane.Fake", "tyr-laboratories", "main",
+                                                      [], [], commit=COMMIT) for t in test_ids))
+        asyncio.run(run())
+
     def test_kill_test_processes(self):
         worktrees = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, worktrees, True)
@@ -124,35 +212,20 @@ class TestRunner(unittest.TestCase):
         '''run_test_async on a worktree whose autotest.py is script; returns
         the test's record, [autotest.py pid, SITL stand-in pid], the slots free
         at each _kill_test_processes call, and the slots free before the run'''
-        tmp = Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, True)
-        test_id, commit = "plane-1", "0" * 40
+        tmp = self.tmpdir()
+        test_id = "plane-1"
         wt = tmp / "worktrees" / test_id
         (wt / "Tools" / "autotest").mkdir(parents=True)
         (wt / "Tools" / "autotest" / "autotest.py").write_text(script)
         shutil.copy2("/bin/sleep", wt / "sitl")
+        template = tmp / "build_templates" / "bld-0-plane"
+        template.mkdir(parents=True)
 
-        def returning(value):
-            async def fake(*args, **kwargs):
-                return value
-            return fake
-
+        async def copy(*args):
+            return wt
         # no git, templates, builds or overlay mounts: the runner gets wt as the test's copy
-        self.set_app("WORKTREES_DIR", tmp / "worktrees")
-        self.set_app("RESULTS_DIR", tmp / "results")
-        self.set_app("tests", {test_id: {
-            "test_id": test_id, "batch_id": None, "vehicle": "Plane", "test": "test.Plane.Fake",
-            "remote": "tyr-laboratories", "ref": "main", "commit": commit,
-            "waf_configure_args": [], "waf_build_args": [], "state": "PENDING",
-            "created_at": time.time(), "finished_at": None, "log": "", "_log_flushed_len": 0,
-            "task": None, "process": None, "worktree": None}})
-        self.set_app("ensure_repo", returning(None))
-        self.set_app("commit_is_local", returning((True, commit)))
-        self.set_app("get_or_create_template", returning(tmp))
-        self.set_app("get_or_create_build_template", returning(tmp))
-        self.set_app("create_test_copy", returning(wt))
-        self.set_app("collect_artifacts", lambda *args: None)
-        self.set_app("cleanup_test_copy", lambda *args: None)
+        self.stub_service(tmp, template, copy)
+        self.record(test_id)
         kills = []
 
         def kill(tid, proc, real=app._kill_test_processes):
@@ -161,8 +234,7 @@ class TestRunner(unittest.TestCase):
         self.set_app("_kill_test_processes", kill)
 
         slots = app.sitl_instance_pool.qsize()
-        asyncio.run(app.run_test_async(test_id, "Plane", "test.Plane.Fake", "tyr-laboratories", "main",
-                                       [], [], commit=commit))
+        self.run_tests(test_id)
         pids = [int(x) for x in (wt / "pids").read_text().split()]
         for pid in pids:
             self.addCleanup(self.kill_group, pid)
@@ -189,6 +261,113 @@ class TestRunner(unittest.TestCase):
         test, pids, kills, slots = self.run_fake_test(FAKE_AUTOTEST)
         self.assertEqual(test["state"], "SUCCESS")
         self.assert_killed_before_slot_returned(pids, kills, slots)
+
+    @staticmethod
+    def make_template(tmp, script):
+        '''a build template as the service leaves it: a waf lock file that
+        records the template's own path, a build directory, and autotest.py'''
+        template = tmp / "build_templates" / "bld-0-plane"
+        (template / "Tools" / "autotest").mkdir(parents=True)
+        (template / "build").mkdir()
+        (template / "Tools" / "autotest" / "autotest.py").write_text(script)
+        (template / LOCK).write_text(str(template))
+        return template
+
+    @staticmethod
+    def snapshot(path):
+        '''every path under path, with each file's contents'''
+        return {str(p.relative_to(path)): p.read_bytes() if p.is_file() else None for p in sorted(path.rglob("*"))}
+
+    @staticmethod
+    def seen(test):
+        '''the JSON a fake autotest.py printed after SEEN; every SEEN line if
+        it did not print exactly one'''
+        lines = [line for line in test["log"].splitlines() if line.startswith("SEEN ")]
+        return json.loads(lines[0][len("SEEN "):]) if len(lines) == 1 else lines
+
+    def copier(self, tmp, kind):
+        '''the service's copy of a template: its overlay mount, or the cp
+        copy it falls back to'''
+        async def copy(test_id, template):
+            dest = tmp / "worktrees" / test_id
+            if kind == "cp":
+                shutil.copytree(template, dest, symlinks=True)
+                return dest
+            self.addCleanup(subprocess.run, ["sudo", "umount", str(dest)], capture_output=True)
+            return await app.overlay_mount(template, dest)
+        return copy
+
+    def assert_overlay(self, wt):
+        '''wt is still the overlay mount (the stub service never cleans up)'''
+        self.assertTrue(os.path.ismount(wt), "no overlay mount: run the tests as the module docstring says")
+
+    def test_waf_builds_in_copy(self):
+        '''a test that runs waf in its copy, as Plane.Replay does, finds it
+        configured, and what waf writes through the template's recorded path
+        lands in the copy, never in the template. The test still runs in its
+        copy's own directory, as the same user and groups, with its BUILDLOGS.
+        For the overlay copy and for the cp copy it falls back to.'''
+        for kind in ("overlay", "cp"):
+            with self.subTest(copy=kind):
+                tmp = self.tmpdir()
+                template = self.make_template(tmp, WAF_AUTOTEST)
+                before = self.snapshot(template)
+                self.stub_service(tmp, template, self.copier(tmp, kind))
+                self.record("plane-1")
+                self.run_tests("plane-1")
+                test, wt = app.tests["plane-1"], tmp / "worktrees" / "plane-1"
+                if kind == "overlay":
+                    self.assert_overlay(wt)
+                self.assertEqual(self.seen(test), {
+                    "configured": True, "cwd": str(wt), "uid": os.getuid(), "gid": os.getgid(),
+                    "groups": os.getgroups(), "buildlogs": str(tmp / "worktrees" / "buildlogs_plane-1")})
+                self.assertEqual(test["state"], "SUCCESS")
+                self.assertEqual((wt / "build" / "Replay").read_text(), "plane-1")
+                self.assertEqual(self.snapshot(template), before)
+
+    def test_concurrent_copies_isolated(self):
+        '''two tests from one template at once, each writing through the
+        template's recorded path: each sees only its own write, in its own
+        copy, and the template stays as it was'''
+        tmp = self.tmpdir()
+        (tmp / "barrier").mkdir()
+        template = self.make_template(tmp, SHARED_AUTOTEST % {"barrier": str(tmp / "barrier")})
+        before = self.snapshot(template)
+        self.stub_service(tmp, template, self.copier(tmp, "overlay"))
+        for test_id in ("plane-1", "plane-2"):
+            self.record(test_id)
+        self.run_tests("plane-1", "plane-2")
+        for test_id in ("plane-1", "plane-2"):
+            with self.subTest(test=test_id):
+                test = app.tests[test_id]
+                self.assert_overlay(tmp / "worktrees" / test_id)
+                self.assertEqual(self.seen(test), [test_id])
+                self.assertEqual(test["state"], "SUCCESS")
+                self.assertEqual(os.listdir(tmp / "worktrees" / test_id / "build"), [test_id])
+        self.assertEqual(self.snapshot(template), before)
+
+    def test_copy_not_at_template_is_error(self):
+        '''the copy cannot be put at the template's path (here the template is
+        gone): the test never starts, and is an ERROR, not a verdict'''
+        tmp = self.tmpdir()
+        gone = tmp / "build_templates" / "bld-gone-plane"
+        wt = tmp / "worktrees" / "plane-1"
+        (wt / "Tools" / "autotest").mkdir(parents=True)
+        (wt / "Tools" / "autotest" / "autotest.py").write_text('open("ran", "w").close()\n')
+
+        async def copy(*args):
+            return wt
+        self.stub_service(tmp, gone, copy)
+        self.record("plane-1")
+        slots = app.sitl_instance_pool.qsize()
+        with self.assertLogs(app.logger, "ERROR"):
+            self.run_tests("plane-1")
+        test = app.tests["plane-1"]
+        self.assertEqual(test["state"], "ERROR")
+        self.assertIn(f"\nUnexpected error: cannot mount the test's copy at its build template's path {gone}: ",
+                      test["log"])
+        self.assertFalse((wt / "ran").exists())
+        self.assertEqual(app.sitl_instance_pool.qsize(), slots)
 
 
 if __name__ == "__main__":

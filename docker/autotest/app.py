@@ -3,6 +3,7 @@ Autotest service — runs ArduPilot SITL tests and exposes results via API.
 Supports concurrent tests using git worktrees for isolation.
 """
 import asyncio
+import ctypes
 import fcntl
 import json
 import logging
@@ -296,6 +297,60 @@ def _worker_cpu_affinity():
             os.sched_setaffinity(0, set(cpus[1:]))
     except (AttributeError, OSError):
         pass
+
+
+# WP8a: waf records the build template's absolute paths (its lock file's
+# run_dir, top_dir and out_dir; build/c4che's SRCROOT, BUILDROOT and INCLUDES)
+# and accepts its lock file only in a directory with the inode of a recorded
+# path. A test's copy lives at another path, so a waf build in it (Plane.Replay
+# builds tool/Replay) was refused as "not configured". Each test's process tree
+# therefore runs in a private mount namespace in which its copy is also mounted
+# at the template's path: every recorded path is the copy, waf builds there,
+# and what the test writes through those paths lands in its own copy, never in
+# the shared template or another test's copy. The test still runs in its copy's
+# own directory. The service has no capabilities, so the mount namespace
+# belongs to a new user namespace that maps only the service's uid and gid: the
+# test runs as the same user and groups, still without capabilities, and sees
+# files of other owners (root's) as owned by nobody.
+_CLONE_NEWNS = 0x00020000
+_CLONE_NEWUSER = 0x10000000
+_MS_BIND = 0x1000
+_MS_REC = 0x4000
+_MS_PRIVATE = 0x40000
+
+
+def _copy_at_template(copy: Path, template: Path):
+    """A preexec_fn that moves the test's process into a private user and mount
+    namespace in which copy is also mounted at template's path. It raises
+    OSError if it cannot, and then the test never starts."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    unshare = libc.unshare
+    unshare.argtypes = [ctypes.c_int]
+    mount = libc.mount
+    mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p]
+    uid, gid = os.getuid(), os.getgid()
+    id_maps = ((b"/proc/self/setgroups", b"deny"),
+               (b"/proc/self/uid_map", b"%d %d 1" % (uid, uid)),
+               (b"/proc/self/gid_map", b"%d %d 1" % (gid, gid)))
+    source, target = os.fsencode(copy), os.fsencode(template)
+
+    def check(rc: int, what: str):
+        if rc != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, f"{what}: {os.strerror(err)}")
+
+    def enter():
+        check(unshare(_CLONE_NEWUSER | _CLONE_NEWNS), "unshare")
+        for path, text in id_maps:
+            fd = os.open(path, os.O_WRONLY)
+            try:
+                os.write(fd, text)
+            finally:
+                os.close(fd)
+        # nothing mounted here propagates out of the namespace
+        check(mount(b"none", b"/", None, _MS_REC | _MS_PRIVATE, None), "make-rprivate")
+        check(mount(source, target, None, _MS_BIND, None), "bind")
+    return enter
 
 
 def _state_for_returncode(rc: int) -> str:
@@ -1177,20 +1232,31 @@ async def run_test_async(test_id: str, vehicle: str, test_target: str,
             run_env["SIM_LOCKSTEP"] = "1"
             run_env["SIM_LOCKSTEP_INSTANCE"] = str(instance_num)
 
+            # WP8a: the test's copy is also at its build template's path
+            enter_namespace = _copy_at_template(wt_path, build_tpl)
+
+            def preexec():
+                _worker_cpu_affinity()
+                enter_namespace()
+
             # --speedup 100: belt-and-suspenders for branches without
             # the SIM_DETERMINISTIC patch.  High enough that SITL never
             # sleeps between frames.
-            proc = await asyncio.create_subprocess_exec(
-                "python3", "Tools/autotest/autotest.py",
-                "--speedup", "100",
-                test_target,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                cwd=wt_path,
-                env=run_env,
-                preexec_fn=_worker_cpu_affinity,
-                start_new_session=True,
-            )
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "python3", "Tools/autotest/autotest.py",
+                    "--speedup", "100",
+                    test_target,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                    cwd=wt_path,
+                    env=run_env,
+                    preexec_fn=preexec,
+                    start_new_session=True,
+                )
+            except subprocess.SubprocessError as e:
+                raise RuntimeError(
+                    f"cannot mount the test's copy at its build template's path {build_tpl}: {e}") from e
             test_info["process"] = proc
 
             line_count = 0

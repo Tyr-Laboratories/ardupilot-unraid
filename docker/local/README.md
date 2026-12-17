@@ -27,6 +27,16 @@ RT-150: the image maps the two submodule URLs that old fork commits still point
 at the jack7169 account (mavlink, DroneCAN/DSDL) to the local module stores, and
 sends every other jack7169 URL to a dead path, so nothing is fetched from it.
 
+Each test runs in a private user and mount namespace in which its copy is also
+mounted at its build template's path (`_copy_at_template` in
+`docker/autotest/app.py`). Waf's lock file and `build/c4che` record the
+template's paths, so a waf build in the copy (Plane.Replay builds
+`tool/Replay`) works as it would in the template, and what it writes lands in
+the test's own copy. The test runs as the service's user, in its copy's own
+directory; files of other owners (root's) show as owned by nobody. The
+namespace needs the `SYS_ADMIN` capability the overlay mounts already use:
+without it no test starts, and each is an ERROR.
+
 Floating-point results on arm64 differ from the old x86-64 server's, so results
 from that server are not numerically comparable with results from this replica.
 
