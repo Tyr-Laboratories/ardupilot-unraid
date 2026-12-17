@@ -8,24 +8,25 @@ re-stack's acceptance.
 
 gate.py --commit SHA --ref REF --out DIR [--sample FILE] [--desk DEST --lane TEXT]
     Waits for both replicas (J11); requires the hostile replica to run the
-    local replica's image and manifest (H40) and every sample test to exist
-    at SHA (proof.py tests); updates both replicas to REF; runs the sample
+    local replica's image and manifest (H40) and its user-site plant to be
+    able to fire (proof.py's own check), and every sample test to exist at
+    SHA (proof.py tests); updates both replicas to REF; runs the sample
     under saturated into DIR/saturated (whose run first builds SHA with an
     unloaded warm-up, H12), then under hostile into DIR/hostile, delivering
     each run as it lands when --desk is given ({profile} in DEST and TEXT
     names the profile; J7, J8); compares the two runs (DIR/compare.txt) and
     prints "GATE: PASS" (exit 0) or "GATE: FAIL: <reason>; ..." (exit 1).
     Exit 2, with one line on stderr, when the gate cannot run: a replica down
-    or on another image or manifest, a sample test missing at SHA, a failed
-    update, a run that made no rows, DEST or TEXT not formatting, any other
-    error, or a usage error.
+    or on another image or manifest, a hostile user-site plant that cannot
+    fire, a sample test missing at SHA, a failed update, a run that made no
+    rows, DEST or TEXT not formatting, any other error, or a usage error.
 
 FILE defaults to gate-sample.txt beside this script, one full test name per
 line. The gate fails on any difference compare.py reports (any compare error
 is "cannot compare"), a run that exited 1 or recorded a load problem (its
 load was not as its profile says), any ERROR or LOST row in either run, and
-any pymavlink plant that ran on the hostile replica (a missing plant or load
-record counts too).
+any plant that ran on the hostile replica, pymavlink's or the user site's (a
+missing plant or load record counts too).
 '''
 
 import argparse
@@ -90,8 +91,9 @@ def run_and_deliver(profile: str, commit: str, ref: str, out: str, tests: list[s
 
 
 def _prepare(commit, ref, sample):
-    '''Both replicas up on one image and manifest, every sample test at
-    commit, then both replicas updated to ref; CannotRun otherwise.'''
+    '''Both replicas up on one image and manifest, the hostile replica's
+    user-site plant able to fire, every sample test at commit, then both
+    replicas updated to ref; CannotRun or proof.Refused otherwise.'''
     local, hostile = (proof.PROFILES[profile] for profile in PROFILES)
     for p, which in ((local, "local"), (hostile, "hostile")):
         try:
@@ -102,6 +104,7 @@ def _prepare(commit, ref, sample):
     if identities[0] != identities[1]:
         raise CannotRun(f"{hostile.container} runs {identities[1]}, {local.container} {identities[0]}: "
                         f"they must match (H40)")
+    proof._check_user_site_plant(hostile)      # a plant that cannot fire would pass the hostile run
     listed = set(proof.list_tests(commit))
     missing = [test for test in sample if test not in listed]
     if missing:

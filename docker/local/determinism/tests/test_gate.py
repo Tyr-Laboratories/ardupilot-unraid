@@ -124,6 +124,7 @@ class GateMainTest(unittest.TestCase):
         for target, name, value in ((replica, "wait_ready", self.wait_ready), (replica, "git_update", self.git_update),
                                     (proof, "container_identity", lambda container: self.identities[container]),
                                     (proof, "list_tests", lambda commit: list(self.listed)),
+                                    (proof, "_check_user_site_plant", self.check_user_site_plant),
                                     (proof, "run_profile", self.run_profile), (proof, "desktop", self.desktop)):
             patcher = mock.patch.object(target, name, value)
             patcher.start()
@@ -134,13 +135,19 @@ class GateMainTest(unittest.TestCase):
         self.down, self.listed, self.update_rc = set(), list(SAMPLE), {}
         self.identities = {"ap-build-local": IDENTITY, "ap-build-hostile": IDENTITY}
         self.events, self.violations, self.run_rc, self.hostile_bin = [], [], {}, b"x"
-        self.load_problems, self.raises = {}, {}
+        self.load_problems, self.raises, self.plant_cannot_fire = {}, {}, False
         self.out, self.desk = tempfile.mkdtemp(dir=self.tmp), os.path.join(self.tmp, "desk")
 
     def wait_ready(self, api, timeout=120):
         self.events.append(("ready", api))
         if api in self.down:
             raise RuntimeError("service not ready")
+
+    def check_user_site_plant(self, p):
+        self.events.append(("user-site", p.container))
+        if self.plant_cannot_fire:
+            raise proof.Refused(f"{p.container}: the user-site plant cannot fire: {proof.USER_SITE}/usercustomize.py "
+                                f"is missing")
 
     def git_update(self, api, ref):
         self.events.append(("update", api, ref))
@@ -186,7 +193,7 @@ class GateMainTest(unittest.TestCase):
         self.assertEqual(out.count("GATE:"), 1)
         sat, hos = os.path.join(self.out, "saturated"), os.path.join(self.out, "hostile")
         self.assertEqual(self.events, [
-            ("ready", LOCAL_API), ("ready", HOSTILE_API),
+            ("ready", LOCAL_API), ("ready", HOSTILE_API), ("user-site", "ap-build-hostile"),
             ("update", LOCAL_API, "fcpm/x"), ("update", HOSTILE_API, "fcpm/x"),
             ("run", "saturated", SHA, "fcpm/x", sat, SAMPLE),
             ("desktop", sat, os.path.join(self.desk, "gate-saturated"), "gate, saturated"),
@@ -259,6 +266,17 @@ class GateMainTest(unittest.TestCase):
             rc, out, err = self.gate()
             self.assertEqual((rc, "GATE:" in out, "Traceback" in err), (2, False, False))
             self.assertEqual(err.splitlines()[-1], "gate.py: KeyError: 'boom'")
+
+    def test_user_site_plant_cannot_fire(self):
+        # WP8 hostile fix, follow-up: the gate asks proof.py's own check up front whether the hostile replica's
+        # user-site plant can fire. When it cannot, the gate exits 2 with one line before anything runs (no update,
+        # no profile), since every hostile run would pass the plant check
+        self.plant_cannot_fire = True
+        rc, out, err = self.gate()
+        self.assertEqual((rc, "GATE:" in out), (2, False))
+        self.assertEqual(err.splitlines(), [f"gate.py: ap-build-hostile: the user-site plant cannot fire: "
+                                            f"{proof.USER_SITE}/usercustomize.py is missing"])
+        self.assertEqual(self.events, [("ready", LOCAL_API), ("ready", HOSTILE_API), ("user-site", "ap-build-hostile")])
 
     def test_unloaded(self):
         # A2 Important 1: a run that exited 1, or that recorded a load problem, fails the gate (and is still

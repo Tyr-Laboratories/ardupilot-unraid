@@ -540,7 +540,8 @@ python3 $DET/gate.py --commit SHA --ref REF --out DIR [--sample FILE] [--desk DE
 ```
 
 It requires the hostile replica up on `ap-build-local`'s image and manifest,
-and every sample test present at SHA. It updates both replicas, then runs
+with its user-site plant able to fire (`proof.py`'s own check, before anything
+runs), and every sample test present at SHA. It updates both replicas, then runs
 `gate-sample.txt` (23 tests) under saturated and then hostile, delivering each
 run as it lands (`{profile}` in DEST and TEXT names the profile). It compares
 the two runs and prints `GATE: PASS` (exit 0) or `GATE: FAIL: <reason>; ...`
