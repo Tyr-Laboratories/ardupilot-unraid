@@ -31,7 +31,7 @@ pycodestyle==2.14.0
 pydantic==2.5.0
 pydantic_core==2.14.1
 pyflakes==3.4.0
-pymavlink==2.4.49
+pymavlink==2.4.50
 pynmeagps==1.2.1
 pyparsing==3.3.4
 pyserial==3.5

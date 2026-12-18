@@ -14,12 +14,19 @@ import tempfile
 import unittest
 from unittest import mock
 
+import classify
+import proof
+
 LOCAL = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 GITCONFIG = "/etc/ardupilot/gitconfig"
 ROOT_FILE = "/etc/passwd"       # a regular file of root's, here and in the image
 IMAGE = "ap-build-local:latest"
 SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 IN_IMAGE_TIMEOUT_S = 300
+# T28: the fork commit whose deterministic board found the image's pymavlink older than the trees' MAVLink XML; with
+# the control and stock commits (classify.py), the trees the replica builds
+H = "9222f279bf280120e04cf814bc877a97dedafb39"
+PYMAVLINK_PINS = ("pymavlink==2.4.50", "MAVProxy==1.8.74")
 # ap_git's whole body: one line, every git the entrypoint runs, as the service user
 AP_GIT_BODY = '    gosu ardupilot env -u GIT_CONFIG_NOSYSTEM GIT_CONFIG_SYSTEM=/etc/ardupilot/gitconfig git "$@"'
 # git named as a command, by absolute path (/usr/bin/git) or as git-<command> (git-config) too; not .git,
@@ -50,6 +57,87 @@ def in_image(script, user, *mounts):
         argv += ["-v", mount]
     return subprocess.run(argv + ["--entrypoint", "sh", IMAGE, "-c", script], capture_output=True, text=True,
                           timeout=IN_IMAGE_TIMEOUT_S)
+
+
+def mavlink_definitions(repo, commit, dest):
+    '''the commit of repo's modules/mavlink at commit, whose MAVLink message
+    definitions host git extracts from repo's module store into
+    dest/<that commit>/message_definitions/v1.0'''
+    mavlink = subprocess.run(["git", "-C", repo, "rev-parse", f"{commit}:modules/mavlink"], capture_output=True,
+                             text=True, check=True).stdout.strip()
+    tree = os.path.join(dest, mavlink)
+    if not os.path.isdir(tree):
+        archive = subprocess.run(["git", "--git-dir", os.path.join(repo, ".git", "modules", "modules", "mavlink"),
+                                  "archive", "--format=tar", mavlink, "message_definitions/v1.0"],
+                                 capture_output=True, check=True).stdout
+        os.makedirs(tree)
+        subprocess.run(["tar", "-x", "-C", tree], input=archive, check=True)
+    return mavlink
+
+
+# Run by python3 -I in the image, with MAVLink commits as its arguments, H's first, whose message definitions are at
+# /xml/<commit>/message_definitions/v1.0. The image's mavgen validates and generates each ardupilotmega.xml as the
+# autotest's install_mavlink_module runs it (Lua, wire protocol 2.0, validation on, into a modules directory), then
+# H's common.xml on its own: a line each, "valid, generated" when it wrote a Lua module for every message it found,
+# else why not, with the first line of the reason it exited. Then the image's own ardupilotmega dialect, and its all
+# dialect, the one the autotest connects with, each parse a NAMED_VALUE_STRING (11060) packed by a Python dialect
+# mavgen generates from H's XML, as the firmware sends it
+MAVLINK_PROBE = r'''import contextlib
+import glob
+import importlib
+import importlib.util
+import io
+import os
+import re
+import sys
+
+from pymavlink.generator import mavgen
+
+
+def lua(xml, name):
+    output = f"/tmp/gen/{name}/scripts/modules/mavlink"
+    said = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(said), contextlib.redirect_stderr(said):
+            done = mavgen.mavgen(mavgen.Opts(output, wire_protocol="2.0", language="Lua"), [xml])
+    except SystemExit as e:
+        if isinstance(e.code, str):     # sys.exit("ERROR: " + the schema's error log)
+            return "refused: " + e.code.splitlines()[0]
+        done = f"exit {e.code}"
+    found = re.search(r"^Found (\d+) MAVLink message types", said.getvalue(), re.M)
+    made = len(glob.glob(f"{output}/mavlink_msg_*.lua"))
+    if done is True and found and made == int(found.group(1)) and os.path.getsize(f"{output}/mavlink_msgs.lua"):
+        return "valid, generated"
+    return f"refused ({done}, {made} modules): " + (said.getvalue().strip().splitlines() or [""])[-1]
+
+
+h = sys.argv[1]
+definitions = "/xml/{}/message_definitions/v1.0/{}".format
+for commit in sys.argv[1:]:
+    print(commit, "ardupilotmega.xml:", lua(definitions(commit, "ardupilotmega.xml"), commit))
+print(h, "common.xml:", lua(definitions(h, "common.xml"), h + "-common"))
+frame = None
+try:
+    os.makedirs("/tmp/gen/packer")
+    with contextlib.redirect_stdout(io.StringIO()):
+        mavgen.mavgen(mavgen.Opts("/tmp/gen/packer/h.py", wire_protocol="2.0", language="Python", validate=False),
+                      [definitions(h, "ardupilotmega.xml")])
+    spec = importlib.util.spec_from_file_location("h", "/tmp/gen/packer/h.py")
+    h_dialect = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(h_dialect)
+    frame = h_dialect.MAVLink_named_value_string_message(1234, b"Lua String", b"Lua String Value").pack(
+        h_dialect.MAVLink(None, srcSystem=1, srcComponent=1))
+except Exception as e:
+    print("packed: nothing,", type(e).__name__, e)
+for name in ("ardupilotmega", "all"):
+    try:
+        dialect = importlib.import_module("pymavlink.dialects.v20." + name)
+        for m in dialect.MAVLink(None).parse_buffer(frame) or []:
+            fields = [repr(getattr(m, f, None)) for f in ("time_boot_ms", "name", "value")]
+            print(f"decoded by {name}:", m.get_type(), m.get_msgId(), *fields)
+    except Exception as e:
+        print(f"decoded by {name}: nothing,", type(e).__name__, e)
+'''
 
 
 # Made in the image as the service user: stores of three repositories, where outer has a submodule at a jack7169 URL
@@ -331,6 +419,41 @@ class LocalImageTest(unittest.TestCase):
         config.read_string(read(os.path.join(LOCAL, "supervisord.conf")))
         environment = [item.strip() for item in config["program:autotest"]["environment"].split(",")]
         self.assertIn('PYTHONNOUSERSITE="1"', environment)
+
+    def test_pins_pymavlink(self):
+        # T28: the image pins pymavlink 2.4.50, the first release that holds the trees' own pymavlink commit: its
+        # schema has the <superseded> element the trees' common.xml uses, and its dialects have NAMED_VALUE_STRING
+        # (11060). MAVProxy stays at 1.8.74, which asks for pymavlink>=2.4.14. The image's manifest records both, so an
+        # image built before the pin fails here
+        requirements = read(os.path.join(LOCAL, "requirements.txt")).splitlines()
+        manifest = in_image("cat /etc/ardupilot/image-manifest.txt", "ardupilot")
+        frozen = manifest.stdout.partition("# pip freeze --all\n")[2].partition("# sha256\n")[0].splitlines()
+        for pin in PYMAVLINK_PINS:
+            with self.subTest(pin):
+                self.assertIn(pin, requirements)
+                self.assertIn(pin, frozen, manifest.stderr)
+
+    def test_pymavlink_reads_the_trees(self):
+        # T28: the image's pymavlink reads the MAVLink XML of every tree the replica builds, stock, control and H, in a
+        # throwaway container of the image as the service user (MAVLINK_PROBE). 2.4.49's mavgen exits on the
+        # <superseded> elements of their common.xml, and its dialects have no NAMED_VALUE_STRING. Host git
+        # extracts each tree's message definitions from the mavlink module store of the extpos checkout (EXTPOS_REPO,
+        # as for the replica)
+        repo = proof.compose_env(os.environ)["EXTPOS_REPO"]
+        with tempfile.TemporaryDirectory() as tmp:
+            xml, probe = os.path.join(tmp, "xml"), os.path.join(tmp, "probe.py")
+            commits = list(dict.fromkeys(mavlink_definitions(repo, commit, xml)
+                                         for commit in (H, classify.CTRL, classify.STOCK)))
+            with open(probe, "w", encoding="utf-8") as f:
+                f.write(MAVLINK_PROBE)
+            os.chmod(probe, 0o644)
+            proc = in_image(f"python3 -I /probe.py {' '.join(commits)}", "ardupilot", f"{xml}:/xml:ro",
+                            f"{probe}:/probe.py:ro")
+        self.assertEqual(proc.stdout.splitlines(),
+                         [f"{commit} ardupilotmega.xml: valid, generated" for commit in commits]
+                         + [f"{commits[0]} common.xml: valid, generated"]
+                         + [f"decoded by {dialect}: NAMED_VALUE_STRING 11060 1234 'Lua String' 'Lua String Value'"
+                            for dialect in ("ardupilotmega", "all")], proc.stderr)
 
 
 if __name__ == "__main__":

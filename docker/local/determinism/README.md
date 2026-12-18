@@ -258,13 +258,15 @@ whose last line must be `IDENTICAL`.
 ## Tests (B8)
 
 On the host, with the standard library only. Most run against a fake API on
-127.0.0.1 and a fake `docker`. Four image tests in `tests/test_local_image.py`
+127.0.0.1 and a fake `docker`. Six image tests in `tests/test_local_image.py`
 need the real docker and `ap-build-local:latest`: they run in throwaway
 containers (`--pull never`, no network, a timeout) as the image runs its
-entrypoint, its checks or its git. They are
+entrypoint, its checks, its git or its pymavlink. They are
 `test_entrypoint_git_rewrites_nested_submodules`, `test_checks_agree_in_image`,
-`test_entrypoint_path` and `test_in_image_never_pulls`. No test touches the
-replicas or their volumes:
+`test_entrypoint_path`, `test_in_image_never_pulls`, `test_pins_pymavlink` and
+`test_pymavlink_reads_the_trees`. The last reads the trees' MAVLink XML with
+host git from the extpos checkout's mavlink module store (`EXTPOS_REPO`, as for
+the replica). No test touches the replicas or their volumes:
 
 ```sh
 python3 -m unittest discover -s docker/local/determinism/tests -t docker/local/determinism
@@ -288,7 +290,12 @@ The replica image (`../Dockerfile`) is linux/arm64 only and pinned throughout:
   `--no-install-recommends`;
 - every pip package under `/usr/local`, in `../requirements.txt`, installed
   with `--no-deps` and then checked with `pip check`. pip, setuptools, wheel
-  and supervisor come from apt, so their apt pins cover them.
+  and supervisor come from apt, so their apt pins cover them. pymavlink is
+  2.4.50, not the bundled server's 2.4.49: 2.4.49's mavgen exits on the
+  `<superseded>` elements of the trees' `common.xml`, and its dialects (the
+  autotest connects with `all`) have no NAMED_VALUE_STRING (11060). 2.4.50 is
+  the first release that holds the trees' own pymavlink commit (T28). MAVProxy
+  stays at 1.8.74, which asks for pymavlink>=2.4.14.
 
 At build time `../image-manifest.sh` writes `/etc/ardupilot/image-manifest.txt`:
 `dpkg-query -W`, `pip freeze --all`, and under `# sha256` the sha256 of

@@ -5,8 +5,10 @@
 # Same OS and toolchain generation as the bundled image's base
 # (ardupilot/ardupilot-dev-chibios:v0.1.5 = Ubuntu 22.04: gcc 11.4, Python 3.10,
 # glibc 2.35), and the Python package versions the bundled server ran
-# (pymavlink 2.4.49, MAVProxy 1.8.74, pexpect 4.9.0). That base image is
-# published for x86-64 only, hence this separate recipe.
+# (MAVProxy 1.8.74, pexpect 4.9.0), but pymavlink 2.4.50 for its 2.4.49, which
+# cannot read the trees' MAVLink XML (T28; determinism/README.md, "Image
+# pins"). That base image is published for x86-64 only, hence this separate
+# recipe.
 #
 # Left out on purpose: CustomBuild + Redis (flight-controller firmware builds;
 # need the x86-only ARM cross toolchain), the admin UI and Caddy (the autotest
