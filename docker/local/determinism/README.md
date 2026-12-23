@@ -504,8 +504,10 @@ usable. It exits 0 only when both pass, 1 when either fails, and 2 when it
 cannot classify: an unreadable run or a `--det` with no rows, a stock universe
 that is empty or holds a name that is not a full Plane or QuadPlane test, a
 directory given twice, a control run not at 331c156c7c or a stock run not at
-74c45fc973 (each run's `run.json` `commit`), or a control or stock run on
-another image than `--det`'s. A log with no failure message matches no other.
+74c45fc973 (each run's `run.json` `commit`), a control or stock run on another
+image than `--det`'s, or a `--det-rerun` at another commit than `--det` (one
+whose `run.json` cannot be read is not refused: its REDs are DET-UNSTABLE). A
+log with no failure message matches no other.
 `classify.py signatures DIR` lists each RED's failure signature.
 
 D2's control is the free-running base: the local branch

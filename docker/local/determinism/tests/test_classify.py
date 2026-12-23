@@ -558,6 +558,35 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(len(err.getvalue().splitlines()), 1)
         self.assertFalse(os.path.exists(out))
 
+    def test_rerun_commit_must_match(self):
+        # M2: compare's identity (image, manifest, SITL binary) cannot see a harness-only difference, so a rerun
+        # taken at another commit than the det run could certify that a RED repeats exactly. It is refused, as a
+        # control run at another commit is (the CLI exits 2, one line, no TSV), also when only one of the two runs
+        # records its commit; a rerun at the det run's own commit is classified
+        root = tempfile.mkdtemp(dir=self.tmp)
+        head, other = "a" * 40, "b" * 40
+        det = self.run_dir(root, "det", [(X, "FAILURE", F)], commit=head)
+        ctrl = [self.run_dir(root, f"ctrl{n}", [(X, "FAILURE", F)], commit=CTRL) for n in (1, 2)]
+        same = self.run_dir(root, "same", [(X, "FAILURE", F)], commit=head)
+        self.assertEqual([r.cls for r in classify.classify(det, same, ctrl, [], UNIVERSE)], ["FORK-ONLY-FAILS"])
+        moved = self.run_dir(root, "moved", [(X, "FAILURE", F)], commit=other)
+        unrecorded = self.run_dir(root, "unrecorded", [(X, "FAILURE", F)])
+        for name, a, b in (("rerun at another commit", det, moved), ("rerun with no commit recorded", det, unrecorded),
+                           ("det with no commit recorded", unrecorded, same)):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "rerun .* commit"):
+                classify.classify(a, b, ctrl, [], UNIVERSE)
+        out, err = os.path.join(root, "out.tsv"), io.StringIO()
+        universe = os.path.join(root, "universe.txt")
+        with open(universe, "w", encoding="utf-8") as f:
+            f.write("test.Plane.StockOnly\n")
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            self.assertEqual(classify.main(["run", "--det", det, "--det-rerun", moved, "--control", *ctrl, "--stock",
+                                            self.run_dir(root, "stock", [], commit=STOCK), "--stock-universe", universe,
+                                            "--out", out]), 2)
+        self.assertEqual(len(err.getvalue().splitlines()), 1)
+        self.assertIn(other, err.getvalue())
+        self.assertFalse(os.path.exists(out))
+
     def test_d2_d3(self):
         self.assertEqual(classify.d2_d3([row("LAYER-DEFECT")]), (False, True))
         self.assertEqual(classify.d2_d3([row("UNEXPLAINED")]), (True, False))

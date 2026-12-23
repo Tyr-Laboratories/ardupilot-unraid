@@ -14,7 +14,9 @@ classify.py run --det DIR [--det-rerun DIR] --control DIR DIR --stock DIR [DIR .
     stock universe is empty or holds a name that is not a full Plane or
     QuadPlane test, a directory is given twice, a control run is not at
     CTRL (the free-running base, I5) or a stock run not at STOCK, a control
-    or stock run is on another image than --det's, or a usage error.
+    or stock run is on another image than --det's, --det-rerun is at another
+    commit than --det (an unreadable one is not refused: its REDs are
+    DET-UNSTABLE), or a usage error.
 classify.py signatures DIR
     Prints "test\\tstate\\tsignature" for each non-SUCCESS row of DIR.
 
@@ -450,7 +452,8 @@ def _check_inputs(det, det_rerun, control, stock, stock_universe):
     '''ValueError unless the inputs can be classified (A2 Important 2, minor 2):
     a stock universe of full Plane and QuadPlane test names, no directory given
     twice, every control run at CTRL and every stock run at STOCK, all on the
-    det run's image.'''
+    det run's image, and a rerun at the det run's own commit (M2: compare's
+    identity cannot see a harness-only difference).'''
     bad = sorted(name for name in stock_universe if not proof.FULL_TEST.fullmatch(name))
     if not stock_universe or bad:
         raise ValueError(f"the stock universe needs full Plane or QuadPlane test names: "
@@ -460,9 +463,18 @@ def _check_inputs(det, det_rerun, control, stock, stock_universe):
         for b in dirs[n + 1:]:
             if _same_dir(a, b):
                 raise ValueError(f"the same directory is given twice: {a} and {b}")
-    image = _run_meta(det).get("image_id")
+    det_meta = _run_meta(det)
+    image = det_meta.get("image_id")
     if not image:
         raise ValueError(f"{det}/run.json has no image_id")
+    if det_rerun is not None:
+        try:
+            rerun_commit = _run_meta(det_rerun).get("commit")
+        except (OSError, ValueError):     # an unreadable rerun is DET-UNSTABLE for every RED (_repeats), not a refusal
+            rerun_commit = det_meta.get("commit")
+        if rerun_commit != det_meta.get("commit"):
+            raise ValueError(f"the rerun {det_rerun} is at {rerun_commit}, not {det}'s {det_meta.get('commit')}: "
+                             f"a rerun must be at the det run's commit")
     for runs, commit, what in ((control, CTRL, "control"), (stock, STOCK, "stock")):
         for run in runs:
             meta = _run_meta(run)
