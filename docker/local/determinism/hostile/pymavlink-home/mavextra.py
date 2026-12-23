@@ -1,7 +1,7 @@
 # AP_FLAKE8_CLEAN
 '''
 A plant for the hostile replica (design 8.8, proof profile 4), mounted at
-/home/ardupilot/.pymavlink, the service's HOME. pymavlink 2.4.49's
+/home/ardupilot/.pymavlink, the service's HOME. pymavlink 2.4.50's
 mavexpression, which mavutil imports, loads $HOME/.pymavlink/mavextra.py and
 imports * from it. A hermetic harness runs with another HOME, so this never
 runs under it; if it does, it leaves a marker naming the program, which
