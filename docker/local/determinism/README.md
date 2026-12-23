@@ -13,6 +13,13 @@ and flake8 run goes through `devbox.sh`.
 | `DETFIX_RUNS` | `/Users/jforbes/Documents/Development.nosync/detfix-proof` |
 | `DETFIX_DESK` | `/Users/jforbes/Documents/Development.nosync/ardupilot-starnav-extpos/.claude/fc-pm-artifacts/determinism-fix/deliveries` (the repo folder, never the Desktop: RT-191) |
 
+A git the tools run on the host never uses another repository than the one it is
+given: `replica.py`, `proof.py tests`, `devbox.sh` and `submodules.sh` drop
+`GIT_DIR` and the other variables `git rev-parse --local-env-vars` prints, which
+a git hook or `git rebase -x` passes down. The unit tests' own git goes through
+`tests/gitenv.py` for the same reason. Never run the suite under `git rebase -x`
+or a hook that does not clear them first.
+
 Long commands (image builds, full builds, `gtests.sh`, `replica.py check` and
 `run --wait`) can outlast a 600 s foreground shell: run them in the background,
 wait for them to exit, and never start a second copy meanwhile.

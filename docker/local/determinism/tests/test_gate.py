@@ -21,6 +21,8 @@ import compare
 import gate
 import proof
 import replica
+from tests import gitenv
+from tests.gitenv import GIT_ENV
 from tests.test_compare import ID, IMG, make_run
 
 SAMPLE = ["test.Plane.GetCapabilities", "test.Plane.ThrottleFailsafe", "test.Plane.FRSkyD",
@@ -38,8 +40,6 @@ DET_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOCAL_API, HOSTILE_API = "http://127.0.0.1:8000/autotest/api/", "http://127.0.0.1:8001/autotest/api/"
 IDENTITY = ("sha256:" + "d" * 64, "b" * 64)
 OMIT = object()      # a run.json key the fake run leaves out
-# the scratch repo's git runs without the developer's global or system config (gpg signing, hooks)
-GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
 
 
 def read(path):
@@ -552,15 +552,7 @@ class TestsCommandTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = tmp.name
         self.repo = os.path.join(self.tmp, "repo")
-        os.makedirs(os.path.join(self.repo, "Tools", "autotest"))
-        with open(os.path.join(self.repo, "Tools", "autotest", "autotest.py"), "w", encoding="utf-8") as f:
-            f.write("# stub\n")
-        git = ["git", "-C", self.repo, "-c", "user.name=test", "-c", "user.email=test@example.invalid"]
-        env = {**os.environ, **GIT_ENV}
-        for args in (["init", "-q"], ["add", "Tools"], ["commit", "-q", "-m", "stub"]):
-            subprocess.run(git + args, check=True, env=env)
-        self.sha = subprocess.run(git + ["rev-parse", "HEAD"], check=True, stdout=subprocess.PIPE, text=True,
-                                  env=env).stdout.strip()
+        self.sha = gitenv.make_tools_repo(self.repo)
         patcher = mock.patch.dict(os.environ, {"DETFIX_WORKTREE": self.repo, **GIT_ENV})
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -577,6 +569,51 @@ class TestsCommandTest(unittest.TestCase):
     def list_into(self, commit, out):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             return proof.main(["tests", "--commit", commit, "--out", out])
+
+    def test_inherited_git_environment_never_reaches_a_repository(self):
+        # Item 11: a test run from a git hook or `git rebase -x` inherits GIT_DIR and the rest of git's local
+        # environment, and an unscrubbed `git init` in its scratch directory re-initialised the caller's repository
+        # (it set core.bare on the real one). With GIT_DIR, GIT_WORK_TREE and friends naming a decoy repository, the
+        # scratch repository's setup and proof.py tests's git archive still act on the scratch repository, and
+        # every byte of the decoy's .git (config, HEAD, refs, index, objects) is as it was
+        decoy = os.path.join(self.tmp, "decoy")
+        os.makedirs(decoy)
+        with open(os.path.join(decoy, "decoy.txt"), "w", encoding="utf-8") as f:
+            f.write("decoy\n")
+        gitenv.git(decoy, "init", "-q")
+        gitenv.git(decoy, "add", "decoy.txt")
+        gitenv.git(decoy, "commit", "-q", "-m", "decoy")
+        before, decoy_head = self.snapshot(os.path.join(decoy, ".git")), gitenv.git(decoy, "rev-parse", "HEAD")
+        self.assertTrue({"config", "HEAD", "index"} <= set(before) and any(n.startswith("refs") for n in before))
+        inherited = {"GIT_DIR": os.path.join(decoy, ".git"), "GIT_WORK_TREE": decoy,
+                     "GIT_INDEX_FILE": os.path.join(decoy, ".git", "index"),
+                     "GIT_OBJECT_DIRECTORY": os.path.join(decoy, ".git", "objects"),
+                     "GIT_COMMON_DIR": os.path.join(decoy, ".git"), "GIT_PREFIX": "sub/"}
+        scratch = os.path.join(self.tmp, "scratch")
+        with mock.patch.dict(os.environ, {**inherited, "DETFIX_WORKTREE": scratch}):
+            sha = gitenv.make_tools_repo(scratch)
+            del self.calls[:]
+            self.assertEqual(self.list_into(sha, os.path.join(self.tmp, "scratch-tests.txt")), 0)
+        # the scratch repository got its commit, and proof.py archived that commit's Tools/ from it
+        self.assertEqual(gitenv.git(scratch, "log", "--format=%s"), "stub")
+        self.assertEqual(gitenv.git(scratch, "rev-parse", "HEAD"), sha)
+        self.assertEqual(gitenv.git(scratch, "ls-tree", "-r", "--name-only", "HEAD"), "Tools/autotest/autotest.py")
+        self.assertEqual(self.calls[-1][1], ["Tools", "Tools/autotest", "Tools/autotest/autotest.py"])
+        # the decoy is byte for byte what it was, with the same HEAD, and no Tools/ in its work tree or index
+        self.assertEqual(self.snapshot(os.path.join(decoy, ".git")), before)
+        self.assertEqual(gitenv.git(decoy, "rev-parse", "HEAD"), decoy_head)
+        self.assertEqual(sorted(os.listdir(decoy)), [".git", "decoy.txt"])
+
+    @staticmethod
+    def snapshot(git_dir):
+        '''{path below git_dir: bytes} of every file in it.'''
+        files = {}
+        for root, _, names in os.walk(git_dir):
+            for name in names:
+                path = os.path.join(root, name)
+                with open(path, "rb") as f:
+                    files[os.path.relpath(path, git_dir)] = f.read()
+        return files
 
     def test_tests(self):
         out = os.path.join(self.tmp, "tests.txt")

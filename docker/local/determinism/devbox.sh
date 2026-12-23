@@ -18,6 +18,11 @@
 #   devbox.sh 'python3 -m pytest -q -k "not panic" <file>'
 set -euo pipefail
 
+# GIT_DIR and the other variables that name a repository, inherited from a git
+# hook or `git rebase -x`, would send every git below to that repository.
+# shellcheck disable=SC2046  # one name per word is the point
+unset $(git rev-parse --local-env-vars)
+
 DEFAULT_WT=/Users/jforbes/Documents/Development.nosync/ardupilot-starnav-extpos/.claude/worktrees/determinism-fix
 WT=${DETFIX_WORKTREE:-$DEFAULT_WT}
 VOLUME=${DETFIX_BUILD_VOLUME:-detfix-build}

@@ -13,6 +13,11 @@
 # store fails loudly instead of being fetched. Written for macOS's bash 3.2.
 set -euo pipefail
 
+# GIT_DIR and the other variables that name a repository, inherited from a git
+# hook or `git rebase -x`, would send every git below to that repository.
+# shellcheck disable=SC2046  # one name per word is the point
+unset $(git rev-parse --local-env-vars)
+
 if [ $# -lt 1 ] || [ $# -gt 2 ]; then
     echo "usage: submodules.sh <checkout> [<store .git dir>]" >&2
     exit 2

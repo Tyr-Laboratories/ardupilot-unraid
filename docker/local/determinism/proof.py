@@ -544,7 +544,7 @@ def list_tests(commit: str) -> list[str]:
     worktree = os.environ.get("DETFIX_WORKTREE") or DEFAULT_WORKTREE
     with tempfile.TemporaryFile() as git_err:
         git = subprocess.Popen(["git", "-C", worktree, "archive", "--format=tar", commit, "Tools"],
-                               stdout=subprocess.PIPE, stderr=git_err)
+                               stdout=subprocess.PIPE, stderr=git_err, env=replica.git_env())
         try:
             proc = _run([DOCKER, "run", "--rm", "-i", "--network", "none", "-v", os.path.join(DET, "enum") + ":/e:ro",
                          "--entrypoint", "bash", IMAGE, "-c",
