@@ -98,8 +98,9 @@ $DET/devbox.sh python3 -m pytest -q Tools/autotest/unittest/<file>.py
 gtests.sh
 ```
 
-Builds and runs every `build/sitl/tests/test_*` binary in devbox under a
-`--debug` configure, then always restores
+Removes the `build/sitl/tests/test_*` files an earlier build left, so that only
+the tests this build makes run, then builds and runs every `test_*` binary in
+devbox under a `--debug` configure, and always restores
 `./waf configure --board sitl --no-submodule-update` (H3: four upstream death
 tests pass only in the debug build, and `test_baro_atmosphere` differs on
 arm64 without it). Each binary runs in its own directory, as `./waf check`

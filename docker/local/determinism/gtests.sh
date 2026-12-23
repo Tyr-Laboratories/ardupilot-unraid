@@ -4,6 +4,9 @@
 # test_baro_atmosphere differs on arm64 without it), then restore the normal
 # configure, whatever happened.
 #
+# Binaries left by an earlier build are removed first, so only the tests this
+# build made run (a stale one could run, and be counted, after its source is gone).
+#
 # Each binary runs in its own directory, as ./waf check runs them, so files a
 # test writes (test_notchfilter's CSVs) stay in build/, out of the worktree.
 # Prints "FAILED <name>" for each failing binary and, as the last line,
@@ -14,6 +17,7 @@ set -euo pipefail
 
 exec "$(dirname "$0")/devbox.sh" '
 rc=0
+rm -f build/sitl/tests/test_*
 if ./waf configure --board sitl --debug --no-submodule-update && ./waf tests; then
     n=0
     f=0
