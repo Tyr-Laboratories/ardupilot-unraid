@@ -4,7 +4,10 @@
 # The base keeps the ARM cross toolchain CustomBuild needs. It is pinned by
 # digest, every pip package under /usr/local is pinned in requirements.txt, and
 # the image manifest records the rest (docker/local/determinism/README.md,
-# "Image pins").
+# "Image pins"). The autotest service gets what the local replica
+# (docker/local) gives it: the same pip versions, root's git config with
+# RT-150's URL rewrites, the clean environment's checks, overlay mounts and a
+# fixed /etc/machine-id.
 FROM ardupilot/ardupilot-dev-chibios:v0.1.5@sha256:456c77a6567649a59146e005bdf035f77cf4daeab9a6430362715d2742008ad7
 
 # Force UTF-8 everywhere so Python subprocesses can print Unicode (em-dashes in
@@ -54,6 +57,10 @@ RUN python3 -m pip install --no-cache-dir --no-deps --disable-pip-version-check 
 COPY docker/local/image-manifest.sh /usr/local/sbin/
 RUN mkdir -p /etc/ardupilot && sh /usr/local/sbin/image-manifest.sh > /etc/ardupilot/image-manifest.txt
 
+# SITL derives the board ID from /etc/machine-id: the replica's fixed one.
+RUN echo 0a9b1c2d3e4f50617283940a1b2c3d4e > /etc/machine-id && \
+    ln -sf /etc/machine-id /var/lib/dbus/machine-id
+
 # Create application directories
 RUN mkdir -p \
     /app/custombuild \
@@ -64,12 +71,41 @@ RUN mkdir -p \
     /data/autotest-workdir \
     /data/autotest-results \
     /data/buildlogs \
+    /data/shared-ardupilot \
     /var/log/supervisor \
     /etc/ardupilot
 
-# Copy config files (paths relative to build context = repo root)
+# Overlay mounts for per-test worktrees (falls back to cp if unavailable).
+RUN printf 'ardupilot ALL=(root) NOPASSWD: /bin/mount, /bin/umount, /usr/bin/mount, /usr/bin/umount\n' \
+        > /etc/sudoers.d/ardupilot-overlay && chmod 0440 /etc/sudoers.d/ardupilot-overlay
+
+# git, for root and the service user alike: /etc/ardupilot/gitconfig, which
+# only root writes (gitconfig-check.sh; docker/local/README.md). The base's
+# /etc/gitconfig goes, so the clean environment (_clean_env in
+# docker/autotest/app.py) reads no system config, as on the replica.
+# - RT-150: nothing is ever fetched from the jack7169 account. The two
+#   submodules the fork's .gitmodules still points there (mavlink,
+#   DroneCAN/DSDL) resolve to the Tyr Laboratories forks, which hold the
+#   pinned commits; every other jack7169 URL goes to a dead path.
+RUN rm -f /etc/gitconfig && \
+    git config --file /etc/ardupilot/gitconfig --add safe.directory '*' && \
+    git config --file /etc/ardupilot/gitconfig --add url.https://github.com/Tyr-Laboratories/mavlink.git.insteadOf https://github.com/jack7169/mavlink && \
+    git config --file /etc/ardupilot/gitconfig --add url.https://github.com/Tyr-Laboratories/mavlink.git.insteadOf https://github.com/jack7169/mavlink.git && \
+    git config --file /etc/ardupilot/gitconfig --add url.https://github.com/Tyr-Laboratories/DSDL.git.insteadOf https://github.com/jack7169/DSDL && \
+    git config --file /etc/ardupilot/gitconfig --add url.https://github.com/Tyr-Laboratories/DSDL.git.insteadOf https://github.com/jack7169/DSDL.git && \
+    git config --file /etc/ardupilot/gitconfig --add url.file:///nonexistent/blocked-by-RT-150/.insteadOf https://github.com/jack7169/ && \
+    git config --file /etc/ardupilot/gitconfig --add url.file:///nonexistent/blocked-by-RT-150/.insteadOf http://github.com/jack7169/ && \
+    git config --file /etc/ardupilot/gitconfig --add url.file:///nonexistent/blocked-by-RT-150/.insteadOf git@github.com:jack7169/ && \
+    git config --file /etc/ardupilot/gitconfig --add url.file:///nonexistent/blocked-by-RT-150/.insteadOf ssh://git@github.com/jack7169/ && \
+    git config --file /etc/ardupilot/gitconfig --add url.file:///nonexistent/blocked-by-RT-150/.insteadOf git://github.com/jack7169/ && \
+    chmod 0644 /etc/ardupilot/gitconfig && \
+    printf '[include]\n\tpath = /etc/ardupilot/gitconfig\n' > /root/.gitconfig && \
+    gosu ardupilot git config --global include.path /etc/ardupilot/gitconfig
+
+# Config files (paths relative to build context = repo root)
 COPY docker/bundled/config/supervisord.conf /etc/ardupilot/supervisord.conf
 COPY docker/bundled/config/Caddyfile /etc/ardupilot/Caddyfile
+COPY docker/local/gitconfig-check.sh /usr/local/sbin/
 COPY docker/bundled/config/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
@@ -92,17 +128,6 @@ COPY --chown=ardupilot:ardupilot ap-build /app/admin/ap-build
 
 # Copy autotest service
 COPY --chown=ardupilot:ardupilot docker/autotest/app.py /app/autotest/
-
-# Allow ardupilot user to run mount/umount for overlay fs (autotest worktrees)
-RUN echo 'ardupilot ALL=(root) NOPASSWD: /bin/mount, /bin/umount' > /etc/sudoers.d/ardupilot-overlay
-
-# Mark data dirs as safe for git (ownership may differ between host and container)
-RUN git config --global --add safe.directory /data/autotest-workdir/ardupilot && \
-    git config --global --add safe.directory /data/custombuild-base/ardupilot && \
-    git config --global --add safe.directory /data/shared-ardupilot && \
-    git config --global --add safe.directory /workdir/ardupilot
-# Copy global gitconfig to ardupilot user too
-RUN cp /root/.gitconfig /home/ardupilot/.gitconfig && chown ardupilot:ardupilot /home/ardupilot/.gitconfig
 
 # Set ownership on data directories
 RUN chown -R ardupilot:ardupilot /data /app /workdir /var/log/supervisor

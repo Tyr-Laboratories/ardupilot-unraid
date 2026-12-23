@@ -1,5 +1,11 @@
 #!/bin/sh
 set -e
+# The image's own tool directories, whatever PATH the container was started
+# with: nothing the entrypoint runs resolves through a checkout (WP8 hostile fix)
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+# WP8 hostile fix: no git without RT-150's URL rewrites (gitconfig-check.sh)
+sh /usr/local/sbin/gitconfig-check.sh /etc/ardupilot/gitconfig
 
 # Ensure data subdirectories exist
 mkdir -p /data/custombuild-base/configs /data/buildlogs /data/shared-ardupilot
@@ -8,9 +14,6 @@ mkdir -p /data/custombuild-base/configs /data/buildlogs /data/shared-ardupilot
 for dir in /data/custombuild-base /data/autotest-workdir /data/autotest-results /data/buildlogs /workdir /data/shared-ardupilot; do
     chown ardupilot:ardupilot "$dir" 2>/dev/null || true
 done
-
-# Mark shared repo as safe for git
-git config --global --add safe.directory /data/shared-ardupilot
 
 # Ensure ccache dir is writable by ardupilot user
 mkdir -p /home/ardupilot/.cache/ccache

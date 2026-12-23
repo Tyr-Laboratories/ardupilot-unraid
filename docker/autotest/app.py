@@ -126,7 +126,7 @@ WAF_LOCK = ".lock-waf_linux_build"
 
 # WP8 hostile fix: the HOME of the processes that run the repository's code
 # for the service (_clean_env), and their git config, a file of the image that
-# only root writes (docker/local/Dockerfile)
+# only root writes (docker/local/Dockerfile, docker/bundled/Dockerfile)
 CLEAN_HOME = WORKDIR / "clean-home"
 CLEAN_GITCONFIG = "/etc/ardupilot/gitconfig"
 # Why a process the service starts keeps the service's own environment (run_cmd's
@@ -494,10 +494,10 @@ def _clean_env() -> dict[str, str]:
     build imports through dronecan, loads $HOME/.pymavlink/mavextra.py;
     PYTHONNOUSERSITE keeps user site-packages out wherever HOME is; LANG and
     LC_ALL make Python read and write UTF-8 text; GIT_CONFIG_GLOBAL is the git
-    config the submodule step needs (RT-150's URL rewrites, and
-    safe.directory and protocol.file.allow for the local module stores),
-    which submodule recursion keeps: it is not one of git's local-env-vars,
-    which git-submodule clears."""
+    config the submodule step needs (RT-150's URL rewrites and
+    safe.directory; on the replica, protocol.file.allow for the local module
+    stores too), which submodule recursion keeps: it is not one of git's
+    local-env-vars, which git-submodule clears."""
     return {
         "PATH": SYSTEM_PATH,
         "HOME": str(CLEAN_HOME),
