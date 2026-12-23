@@ -99,17 +99,6 @@ services:
       - admin
       - autotest
 
-  # --- Cloudflare Tunnel: public ingress ---
-  cloudflared:
-    image: cloudflare/cloudflared:latest
-    container_name: ardupilot-cloudflared
-    restart: unless-stopped
-    command: tunnel run
-    environment:
-      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN}
-    depends_on:
-      - caddy
-
 volumes:
   ardupilot-logs:
     driver: local
