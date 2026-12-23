@@ -8,9 +8,10 @@
 # builds they start can read it.
 #
 # The repositories: on first start it seeds, from GitHub, the ones the
-# services would otherwise each clone for themselves, with the same two
-# remotes; if a start is cut short, the next one resumes where it stopped
-# instead of starting over:
+# services would otherwise each clone for themselves. If a start is cut short
+# the next one resumes where it stopped instead of starting over. Every start
+# then leaves each of them with exactly two remotes, and remotes.json with
+# exactly those two entries:
 #   - 'origin'           = upstream ArduPilot (pushes go nowhere:
 #                          /etc/ardupilot/gitconfig)
 #   - 'tyr-laboratories' = the Tyr Laboratories fork, over SSH with the key
@@ -18,9 +19,9 @@
 # CustomBuild's builder) is checked out at the fork's default branch with its
 # submodules: RT-150's rewrites send the two jack7169 URLs its .gitmodules
 # still names to the Tyr forks, and the URLs stored are the Tyr ones.
-# CustomBuild's own repository is a local clone of it, and remotes.json lists
-# the same two remotes. The services' own clones are then skipped
-# (ensure_repo() in docker/autotest/app.py, CustomBuild's clone_if_needed).
+# CustomBuild's own repository is a local clone of it. The services' own
+# clones are then skipped (ensure_repo() in docker/autotest/app.py,
+# CustomBuild's clone_if_needed).
 set -e
 # The image's own tool directories, whatever PATH the container was started
 # with: nothing the entrypoint runs resolves through a checkout (WP8 hostile fix)
@@ -31,6 +32,7 @@ sh /usr/local/sbin/gitconfig-check.sh /etc/ardupilot/gitconfig
 
 G=/data/shared-ardupilot
 C=/data/custombuild-base/ardupilot
+REMOTES_JSON=/data/custombuild-base/configs/remotes.json
 KEY=/run/ap-git-key
 UPSTREAM=https://github.com/ArduPilot/ardupilot.git
 FORK=git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git
@@ -76,6 +78,22 @@ set_remote() {
     fi
 }
 
+# Exactly origin and tyr-laboratories in repository $1: remotes added since
+# (the autotest API's add-remote, CustomBuild's remotes.json) last until here
+only_our_remotes() {
+    set_remote "$1" origin "$UPSTREAM"
+    set_remote "$1" tyr-laboratories "$FORK"
+    ap_git -C "$1" remote | while read -r name; do
+        case "$name" in
+            origin | tyr-laboratories) ;;
+            *)
+                echo "[entrypoint] removing remote $name from $1"
+                ap_git -C "$1" remote remove "$name"
+                ;;
+        esac
+    done
+}
+
 # Store, for every submodule URL that names the jack7169 account, the URL
 # RT-150's rewrites resolve it to (ls-remote --get-url applies insteadOf
 # without contacting the remote), so no config in the golden repo names it
@@ -116,8 +134,7 @@ if [ ! -e "$G/.git/ap-build-seeded" ]; then
         find "$G" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
     fi
     ap_git init -q "$G"
-    set_remote "$G" origin "$UPSTREAM"
-    set_remote "$G" tyr-laboratories "$FORK"
+    only_our_remotes "$G"
     ap_git -C "$G" fetch origin
     ap_git -C "$G" fetch --no-tags tyr-laboratories
     ap_git -C "$G" remote set-head origin --auto
@@ -129,8 +146,7 @@ if [ ! -e "$G/.git/ap-build-seeded" ]; then
     gosu ardupilot touch "$G/.git/ap-build-seeded"
     echo "[entrypoint] seed complete: $(ap_git -C "$G" rev-parse HEAD)"
 fi
-set_remote "$G" origin "$UPSTREAM"
-set_remote "$G" tyr-laboratories "$FORK"
+only_our_remotes "$G"
 store_rewritten_submodule_urls
 
 if [ ! -e "$C/.git/ap-build-seeded" ]; then
@@ -141,12 +157,42 @@ if [ ! -e "$C/.git/ap-build-seeded" ]; then
     fi
     gosu ardupilot touch "$C/.git/ap-build-seeded"
 fi
-set_remote "$C" origin "$UPSTREAM"
-set_remote "$C" tyr-laboratories "$FORK"
+only_our_remotes "$C"
 
-if [ ! -e /data/custombuild-base/configs/remotes.json ]; then
-    install -o ardupilot -g ardupilot -m 0644 /etc/ardupilot/remotes.json /data/custombuild-base/configs/remotes.json
-fi
+# remotes.json: its origin and tyr-laboratories entries (their releases kept,
+# their URLs ours), the seed's where one is missing, and no other
+gosu ardupilot python3 -I - "$REMOTES_JSON" /etc/ardupilot/remotes.json <<'EOF'
+import json
+import os
+import sys
+
+path, seed_path = sys.argv[1], sys.argv[2]
+with open(seed_path) as f:
+    seed = json.load(f)
+try:
+    with open(path) as f:
+        current = json.load(f)
+    if not isinstance(current, list):
+        raise ValueError("not a list")
+except FileNotFoundError:
+    current = None
+except ValueError as e:
+    print(f"[entrypoint] replacing {path}, which cannot be read ({e}), with the seed", file=sys.stderr)
+    current = None
+ours = {remote["name"]: remote for remote in seed}
+kept = []
+for remote in current or []:
+    name = remote.get("name") if isinstance(remote, dict) else None
+    if name in ours and name not in [k["name"] for k in kept]:
+        kept.append(dict(remote, url=ours[name]["url"]))
+    else:
+        print(f"[entrypoint] removing remote {name} from {path}")
+kept += [remote for name, remote in ours.items() if name not in [k["name"] for k in kept]]
+if kept != current:
+    with open(path + ".tmp", "w") as f:
+        json.dump(kept, f, indent=2)
+    os.replace(path + ".tmp", path)
+EOF
 
 # Set default env vars for supervisord %(ENV_*) interpolation
 export CBS_LOG_LEVEL="${CBS_LOG_LEVEL:-INFO}"
