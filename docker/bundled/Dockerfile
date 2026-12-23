@@ -5,9 +5,12 @@
 # digest, every pip package under /usr/local is pinned in requirements.txt, and
 # the image manifest records the rest (docker/local/determinism/README.md,
 # "Image pins"). The autotest service gets what the local replica
-# (docker/local) gives it: the same pip versions, root's git config with
-# RT-150's URL rewrites, the clean environment's checks, overlay mounts and a
-# fixed /etc/machine-id.
+# (docker/local) gives it: root's git config with RT-150's URL rewrites, the
+# clean environment's checks, overlay mounts, a fixed /etc/machine-id, and the
+# replica's pip versions except where CustomBuild pins its own (packaging 25.0
+# and requests 2.31.0, where the replica has 26.4 and 2.34.2) and pyserial,
+# which here is the base's apt package (3.5, the replica's version) rather
+# than a /usr/local one; CustomBuild and the admin UI add their own packages.
 FROM ardupilot/ardupilot-dev-chibios:v0.1.5@sha256:456c77a6567649a59146e005bdf035f77cf4daeab9a6430362715d2742008ad7
 
 # Force UTF-8 everywhere so Python subprocesses can print Unicode (em-dashes in
@@ -59,7 +62,7 @@ RUN mkdir -p /etc/ardupilot && sh /usr/local/sbin/image-manifest.sh > /etc/ardup
 
 # SITL derives the board ID from /etc/machine-id: the replica's fixed one.
 RUN echo 0a9b1c2d3e4f50617283940a1b2c3d4e > /etc/machine-id && \
-    ln -sf /etc/machine-id /var/lib/dbus/machine-id
+    mkdir -p /var/lib/dbus && ln -sf /etc/machine-id /var/lib/dbus/machine-id
 
 # Create application directories
 RUN mkdir -p \
