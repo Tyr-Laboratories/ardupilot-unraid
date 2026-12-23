@@ -1,11 +1,11 @@
 #!/bin/sh
 # Bundled server entrypoint, run as root before supervisord. On first start it
 # seeds, from GitHub, the repositories the services would otherwise each clone
-# for themselves, with the same two remotes:
-#   - remote 'origin'           = upstream ArduPilot (pushes go nowhere:
-#                                 /etc/ardupilot/gitconfig)
-#   - remote 'tyr-laboratories' = the Tyr Laboratories fork, over SSH with the
-#                                 deploy key at /data/ssh
+# for themselves, with the same two remotes; if a start is cut short, the next
+# one resumes where it stopped instead of starting over:
+#   - 'origin'           = upstream ArduPilot (pushes go nowhere:
+#                          /etc/ardupilot/gitconfig)
+#   - 'tyr-laboratories' = the Tyr Laboratories fork, over SSH with the key
 # The golden repo (/data/shared-ardupilot, shared by the autotest service and
 # CustomBuild's builder) is checked out at the fork's default branch with its
 # submodules: RT-150's rewrites send the two jack7169 URLs its .gitmodules
@@ -72,22 +72,36 @@ store_rewritten_submodule_urls() {
     done
 }
 
-if [ ! -e "$G/waf" ]; then
-    if ! gosu ardupilot test -r /data/ssh/id_ed25519; then
-        echo "[entrypoint] refusing to seed $G: the service user cannot read the deploy key /data/ssh/id_ed25519" \
-            "(SECRETS_DIR in docker-compose.yml)" >&2
+# Before any download: the fork must be listable with the deploy key
+preflight() {
+    if ! gosu ardupilot test -s /data/ssh/known_hosts || ! gosu ardupilot test -r /data/ssh/id_ed25519; then
+        echo "[entrypoint] refusing to seed $G: no deploy key or known_hosts in /data/ssh (SECRETS_DIR in" \
+            "docker-compose.yml; README.md, Deployment)" >&2
         exit 1
     fi
-    echo "[entrypoint] seeding $G from GitHub (first start: several minutes)"
-    find "$G" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
-    ap_git clone --no-checkout "$UPSTREAM" "$G"
-    ap_git -C "$G" remote add tyr-laboratories "$FORK"
-    ap_git -C "$G" fetch --no-tags tyr-laboratories
-    ap_git -C "$G" remote set-head tyr-laboratories --auto
-    ap_git -C "$G" checkout --detach tyr-laboratories/HEAD
-fi
+    if ! ap_git ls-remote --heads "$FORK" >/dev/null; then
+        echo "[entrypoint] refusing to seed $G: cannot list $FORK with the deploy key (the error above)" >&2
+        exit 1
+    fi
+}
+
+# Each step leaves what it fetched or wrote in place, so a start cut short
+# resumes with the next; only a directory with no repository in it is cleared.
 if [ ! -e "$G/.git/ap-build-seeded" ]; then
-    # first start, or one cut short after the checkout
+    preflight
+    echo "[entrypoint] seeding $G from GitHub (first start: several minutes; resumes if cut short)"
+    if [ ! -d "$G/.git" ]; then
+        find "$G" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+    fi
+    ap_git init -q "$G"
+    set_remote "$G" origin "$UPSTREAM"
+    set_remote "$G" tyr-laboratories "$FORK"
+    ap_git -C "$G" fetch origin
+    ap_git -C "$G" fetch --no-tags tyr-laboratories
+    ap_git -C "$G" remote set-head origin --auto
+    ap_git -C "$G" remote set-head tyr-laboratories --auto
+    ap_git -C "$G" show-ref -q --verify refs/heads/master || ap_git -C "$G" branch --track master origin/master
+    ap_git -C "$G" checkout -q -f --detach tyr-laboratories/HEAD
     ap_git -C "$G" submodule update --init --recursive
     store_rewritten_submodule_urls
     gosu ardupilot touch "$G/.git/ap-build-seeded"
@@ -97,11 +111,13 @@ set_remote "$G" origin "$UPSTREAM"
 set_remote "$G" tyr-laboratories "$FORK"
 store_rewritten_submodule_urls
 
-if [ ! -e "$C/.git" ]; then
-    echo "[entrypoint] seeding $C from $G"
-    rm -rf "$C"
-    ap_git clone --no-checkout --branch master "$G" "$C"
-    ap_git -C "$C" checkout -q master
+if [ ! -e "$C/.git/ap-build-seeded" ]; then
+    if ! ap_git -C "$C" rev-parse -q --verify 'HEAD^{commit}' >/dev/null 2>&1; then
+        echo "[entrypoint] seeding $C from $G"
+        rm -rf "$C"
+        ap_git clone -q --branch master "$G" "$C"
+    fi
+    gosu ardupilot touch "$C/.git/ap-build-seeded"
 fi
 set_remote "$C" origin "$UPSTREAM"
 set_remote "$C" tyr-laboratories "$FORK"
