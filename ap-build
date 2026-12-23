@@ -4,7 +4,7 @@
 
 set -euo pipefail
 
-BASE_URL="${AP_BUILD_URL:-http://100.99.196.120:8000}"
+BASE_URL="${AP_BUILD_URL:-http://ap-build:8000}"
 API="${BASE_URL}/api/v1"
 AUTOTEST_API="${BASE_URL}/autotest/api"
 
@@ -111,7 +111,7 @@ AUTH:
   ap-build killswitch <on|off>                        Toggle public access killswitch
 
 ENVIRONMENT:
-  AP_BUILD_URL       Base URL (default: http://100.99.196.120:8000)
+  AP_BUILD_URL       Base URL (default: http://ap-build:8000, the tailnet name; LAN: http://192.168.0.45:8000)
   AP_AUTH_PASSWORD    Password for auto-login (skips interactive prompt)
 
 EXAMPLES:
