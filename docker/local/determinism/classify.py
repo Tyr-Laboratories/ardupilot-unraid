@@ -85,11 +85,14 @@ INTENTIONAL = {"test.Plane.SpinRealDynamicsDemonstration"}
 # (/Users/jforbes/Documents/Development.nosync/ardupilot-starnav-extpos). An
 # entry applies only when the RED's normalized signature fully matches its
 # pattern, which is that signature in the run it was recorded from
-# (tests/test_classify.py EVIDENCE), no looser. An entry whose control or
-# stock run passes, or could, or whose signature is only a symptom, also has
-# an anchor: a regex searched (re.M; (?s) to span lines in order) in the RED's
-# log for the root cause's own text, found in its evidence log and in no
-# passing run of the test (tests/test_classify.py PASSING_RUNS).
+# (tests/test_classify.py EVIDENCE), no looser. An entry also has an anchor
+# when its control or stock run could pass by host timing, or when its
+# signature is only a symptom shared by several waits of the same test: a
+# regex searched (re.M; (?s) to span lines in order) in the RED's log for the
+# root cause's own text, found in its evidence log and in no passing run of
+# the test (tests/test_classify.py PASSING_RUNS). The other entries have none:
+# their control runs failed in all 5 recorded runs, so KNOWN hides no
+# LAYER-DEFECT there.
 KNOWN = {
     "test.Plane.MainFlight": (
         "FORK-BEHAVIOR",
