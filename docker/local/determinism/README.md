@@ -490,16 +490,15 @@ and stock verdicts count only with a root cause (RT-182), so a `KNOWN` entry
 gives a RED its recorded class even when a control run passes, but only while
 the RED's normalized signature matches the entry's pattern and, for an entry
 with an anchor, its log holds the root cause's own text; a RED that fails
-another way falls through to the later rules. There is no ENV class: the
-replica is where verdicts come from (RT-166), so a RED caused by its
-environment is a defect to fix, never a label (RT-161/162). A RED whose log
-shows a known defect of that environment (`REPLICA_DEFECTS`: waf refused in a
-test's copy, the image's pymavlink rejecting the mavlink XML, terrain that
-never finishes loading) is
-INFRA, whatever the control and stock runs show, so D3 fails until it is fixed.
-A deterministic RED of a test in `NO_CREDIT` is UNEXPLAINED, so D3 fails,
-whatever the control and stock runs show; a GREEN of it is unaffected. Its only
-entry is Plane.Replay: the free-running control and stock panic at
+another way falls through to the later rules. There is no ENV class: the replica
+is where verdicts come from (RT-166), so a RED caused by its environment is a
+defect to fix, never a label (RT-161/162). A RED whose log shows a known defect
+of that environment (`REPLICA_DEFECTS`: waf refused in a test's copy, the
+image's pymavlink rejecting the mavlink XML, terrain that never finishes
+loading) is INFRA, whatever the control and stock runs show, so D3 fails until
+it is fixed. A deterministic RED of a test in `NO_CREDIT` is UNEXPLAINED, so D3
+fails, whatever the control and stock runs show; a GREEN of it is unaffected.
+Its only entry is Plane.Replay: the free-running control and stock panic at
 `--speedup 100` ('Failed to log replay block') on this host, so no comparison is
 usable. It exits 0 only when both pass, 1 when either fails, and 2 when it
 cannot classify: an unreadable run or a `--det` with no rows, a stock universe
