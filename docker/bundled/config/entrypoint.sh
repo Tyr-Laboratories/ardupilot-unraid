@@ -112,6 +112,30 @@ store_rewritten_submodule_urls() {
     done
 }
 
+# A submodule clone cut short leaves a store with no commit checked out, which
+# `submodule update` will neither use nor clone again: remove each such store,
+# then each working tree whose .git file points at a store that is gone, so
+# the update clones them afresh
+drop_unfinished_submodule_clones() {
+    find "$G/.git/modules" -name HEAD -type f 2>/dev/null | while read -r head; do
+        store=$(dirname "$head")
+        [ -f "$store/config" ] || continue
+        ap_git --git-dir="$store" rev-parse -q --verify 'HEAD^{commit}' >/dev/null 2>&1 && continue
+        echo "[entrypoint] removing the unfinished submodule clone $store"
+        rm -rf "$store"
+    done
+    links=$(find "$G" -path "$G/.git" -prune -o -name .git -type f -print | sort)
+    echo "$links" | while read -r link; do
+        [ -f "$link" ] || continue
+        tree=$(dirname "$link")
+        gitdir=$(sed -n 's/^gitdir: //p' "$link")
+        case "$gitdir" in /*) ;; *) gitdir="$tree/$gitdir" ;; esac
+        [ -d "$gitdir" ] && continue
+        echo "[entrypoint] removing $tree, whose submodule clone is gone"
+        case "$tree" in "$G"/?*) rm -rf "$tree" ;; esac
+    done
+}
+
 # Before any download: the fork must be listable with the deploy key
 preflight() {
     if ! [ -s "$KEY/known_hosts" ] || ! [ -s "$KEY/id_ed25519" ]; then
@@ -141,6 +165,7 @@ if [ ! -e "$G/.git/ap-build-seeded" ]; then
     ap_git -C "$G" remote set-head tyr-laboratories --auto
     ap_git -C "$G" show-ref -q --verify refs/heads/master || ap_git -C "$G" branch --track master origin/master
     ap_git -C "$G" checkout -q -f --detach tyr-laboratories/HEAD
+    drop_unfinished_submodule_clones
     ap_git -C "$G" submodule update --init --recursive
     store_rewritten_submodule_urls
     gosu ardupilot touch "$G/.git/ap-build-seeded"
