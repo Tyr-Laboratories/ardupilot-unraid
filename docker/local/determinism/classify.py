@@ -27,7 +27,8 @@ Classes, the first that applies:
   INTENTIONAL       a standing intentional failure (RT-109)
   KNOWN's class     a root-caused verdict (KNOWN): FORK-BEHAVIOR, FORK-DEFECT,
                     TEST-DEFECT or STOCK-ALSO-FAILS, only when the RED's
-                    normalized signature matches the entry's pattern
+                    normalized signature matches the entry's pattern and,
+                    for an entry with an anchor, its log holds the anchor
   UNEXPLAINED       a test whose control and stock runs give no usable
                     comparison (NO_CREDIT)
   LAYER-DEFECT      a control run passes it: it passes free-running at the base
@@ -50,9 +51,11 @@ KNOWN comes before the control and stock rules because free-running control
 and stock lanes are host-influenced by design, so their verdicts count only
 with a root cause (RT-182): a root-caused RED keeps its recorded class even
 when a control run passes by host timing. An entry applies only while the RED
-fails with the signature its root cause was recorded with; a RED that fails
-another way, or without a failure message, falls through to the rules after
-KNOWN, so a new failure is never masked.
+fails with the signature its root cause was recorded with and, where the
+signature alone is not specific to the root cause, while its log shows that
+root cause (the entry's anchor); a RED that fails another way, without a
+failure message, or without the anchor falls through to the rules after KNOWN,
+so a new failure is never masked.
 
 Built on FC-PM's rebase-4.7.3-tools/classify.py (INTENTIONAL, KNOWN, RULES
 without the old layer's stall rules, FAIL_RE, STEP_RE, signature).
@@ -72,12 +75,16 @@ import proof
 INTENTIONAL = {"test.Plane.SpinRealDynamicsDemonstration"}
 
 # Root-caused verdicts, which count ahead of the control and stock runs
-# (RT-182): test -> (class, why, signature pattern). The why gives the root
-# cause and its source, a ruling or a report of FC-PM's T28 investigation
-# (.superpowers/sdd/plan-20261216/t28-*.md). An entry applies only when the
-# RED's normalized signature fully matches its pattern, which is that
-# signature in the run it was recorded from (tests/test_classify.py
-# EVIDENCE), no looser.
+# (RT-182): test -> (class, why, signature pattern[, anchor]). The why gives
+# the root cause and its source, a ruling or a report of FC-PM's T28
+# investigation (.superpowers/sdd/plan-20261216/t28-*.md). An entry applies
+# only when the RED's normalized signature fully matches its pattern, which is
+# that signature in the run it was recorded from (tests/test_classify.py
+# EVIDENCE), no looser. An entry whose control or stock run passes, or could,
+# or whose signature is only a symptom, also has an anchor: a regex searched
+# (re.M; (?s) to span lines in order) in the RED's log for the root cause's
+# own text, found in its evidence log and in no passing run of the test
+# (tests/test_classify.py PASSING_RUNS).
 KNOWN = {
     "test.Plane.MainFlight": (
         "FORK-BEHAVIOR",
@@ -99,7 +106,10 @@ KNOWN = {
         "FORK-BEHAVIOR",
         "RT-15 cruise 18: the GUIDED loiter flies 92-95 m, not 100+-5, and a stock rally bug keeps it climbing "
         "(t28-inv-B.md #4)",
-        r"AutoTestTimeoutException\('Failed to attain Altitude want #, reached #'\)"),
+        r"AutoTestTimeoutException\('Failed to attain Altitude want #, reached #'\)",
+        # 30 circle samples in a row at 90-95 m, below the 95-105 window
+        r"(?:AT-[\d.]+: wait-circling: got-r=9[0-4]\.\d+ want-r=100 [^\n]*\n"
+        r"(?:(?!AT-[\d.]+: wait-circling: )[^\n]*\n)*){30}"),
     "test.Plane.DO_CHANGE_SPEED": (
         "FORK-BEHAVIOR",
         "RT-15 cruise 18: the test hard-codes stock cruise 22 (t28-inv-C.md #1)",
@@ -132,7 +142,9 @@ KNOWN = {
         "FORK-BEHAVIOR",
         "RT-15 max 45 at full stick: the 33 m/s landing turn crosses the fence; control passes by 0.1-0.64 m "
         "(t28-inv-D.md #3)",
-        r"AutoTestTimeoutException\('Failed to DISARM within #s'\)"),
+        r"AutoTestTimeoutException\('Failed to DISARM within #s'\)",
+        # the fence breached on the landing leg
+        r"(?s)AP: Mission: 11 Land\n.*?AP: Polygon fence breached"),
     "test.Plane.ScriptedArmingChecksApplet": (
         "FORK-BEHAVIOR",
         "RT-15 cruise 18: SCALING_SPEED 15 is within 20% of it, so no 'fail: Scaling spd' (t28-inv-D.md #5)",
@@ -165,12 +177,18 @@ KNOWN = {
         "FORK-DEFECT",
         "stock AP_Compass race: learning mixes samples from both offsets; lockstep's 20 ms gap exposes it; kept RED "
         "(t28-inv-E.md #2)",
-        r"NotAchievedException\('parameter COMPASS_OFS_X want=# got=#'\)"),
+        r"NotAchievedException\('parameter COMPASS_OFS_X want=# got=#'\)",
+        # the learn still pending at the first poll after the offset write, then run
+        r"(?s)COMPASS_OFS_X is now 1100\.000000\n[^\n]*Got parameter value \(COMPASS_LEARN=3\.000000\)\n"
+        r".*?AP: CompassLearn: Finished"),
     "test.Plane.ExtPosRecordedOriginGPSConfigured": (
         "FORK-DEFECT",
         "AHRS takes ExtPos as origin at 3.24 s (AP_AHRS.cpp:1662-1681), so the recorded origin never loads "
         "(RT-187; t28-inv-F.md #2)",
-        r"NotAchievedException\('recorded origin never loaded with GPS configured but hardware absent \(##\)'\)"),
+        r"NotAchievedException\('recorded origin never loaded with GPS configured but hardware absent \(##\)'\)",
+        # an origin set inside the 10 s grace, at a field elevation that is not the recorded origin's 0 m
+        r"AT-000\d\.\d: AP: EKF3 IMU0 origin set\n[^\n]*AP: EKF3 IMU1 origin set\n"
+        r"[^\n]*AP: Field Elevation Set: [1-9]\d*m"),
     "test.Plane.DO_CHANGE_ALTITUDE": (
         "TEST-DEFECT",
         "the test serves no terrain, so terrain height reads 0; fixed upstream in be40f5985f (t28-inv-B.md #3)",
@@ -202,7 +220,10 @@ KNOWN = {
         "STOCK-ALSO-FAILS",
         "stock EKF3 wind-as-truth P defect sets bad_airspeed, then a one-step DCM selection; fixed upstream c67963979e "
         "(Plane-4.7.3) (t28-inv-G.md)",
-        r"NotAchievedException\('GLOBAL_POSITION_INT diverged from simstate by #m \(max=#m'\)"),
+        r"NotAchievedException\('GLOBAL_POSITION_INT diverged from simstate by #m \(max=#m'\)",
+        # the one-step DCM selection at the diverged sample, before the harness's next set_parameters
+        r"(?s)Exception caught: GLOBAL_POSITION_INT diverged(?:(?!set_parameters).)*?AP: AHRS: DCM active\n"
+        r"(?:(?!set_parameters).)*?AP: AHRS: EKF3 active"),
 }
 
 # (class, label, regex searched in the RED's log)
@@ -294,14 +315,19 @@ def _log(run, test):
         return ""
 
 
-def _known(test, sig):
+def _known(test, sig, log):
     '''(class, why) of test's KNOWN entry when sig, normalized, fully matches
-    its pattern; None otherwise, and for a log with no failure message.'''
+    its pattern and log holds its anchor, if it has one; None otherwise, and
+    for a log with no failure message.'''
     entry = KNOWN.get(test)
     if entry is None or sig in (NO_MESSAGE, NO_LOG):
         return None
-    cls, why, pattern = entry
-    return (cls, why) if re.fullmatch(pattern, normalize(sig)) else None
+    cls, why, pattern, *anchor = entry
+    if not re.fullmatch(pattern, normalize(sig)):
+        return None
+    if anchor and not re.search(anchor[0], log, re.M):
+        return None
+    return cls, why
 
 
 def _rule(text, cls):
@@ -353,7 +379,7 @@ def _class(test, state, log, sig, repeat, no_repeat, ctrl, stock, in_universe):
         return "INFRA", f"a replica defect: {defect}"
     if test in INTENTIONAL:
         return "INTENTIONAL", "standing intentional failure (RT-109)"
-    known = _known(test, sig)
+    known = _known(test, sig, log)
     if known:
         return known
     no_credit = NO_CREDIT.get(proof.family_name(test))

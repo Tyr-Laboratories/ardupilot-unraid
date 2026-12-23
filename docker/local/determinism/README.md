@@ -488,7 +488,8 @@ FORK-ONLY-FAILS. The script's docstring defines each. D2 fails on any
 LAYER-DEFECT; D3 on any DET-UNSTABLE, INFRA or UNEXPLAINED. Free-running control
 and stock verdicts count only with a root cause (RT-182), so a `KNOWN` entry
 gives a RED its recorded class even when a control run passes, but only while
-the RED's normalized signature matches the entry's pattern; a RED that fails
+the RED's normalized signature matches the entry's pattern and, for an entry
+with an anchor, its log holds the root cause's own text; a RED that fails
 another way falls through to the later rules. There is no ENV class: the
 replica is where verdicts come from (RT-166), so a RED caused by its
 environment is a defect to fix, never a label (RT-161/162). A RED whose log

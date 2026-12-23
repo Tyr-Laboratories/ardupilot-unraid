@@ -60,6 +60,38 @@ EVIDENCE = dict.fromkeys(["test.Plane." + name for name in (
     "test.Plane.AUTOTUNE": "repair-4cb3df577a-1",
     "test.Plane.DeadreckoningNoAirSpeed": "height-8d516134dd-1",
 }
+FENCE_RET_RALLY = "AutoTestTimeoutException('Failed to attain Altitude want 615.14, reached 910.49')"
+CIRCLING = "AT-{:06.1f}: wait-circling: got-r={} want-r=100 avg-r=92.58 off t=0.59/5 want-a=180.0 got-a=\n"
+# The entries that must carry a root-cause log anchor (fix round 1, K1), each with the lines of its evidence log
+# (EVIDENCE) that hold the root cause, ahead of its FAILED line
+ANCHOR_LOGS = {
+    "test.Plane.FenceEnableDisableAux": ("AT-0114.4: AP: Mission: 11 Land\nAT-0117.2: AP: Polygon fence breached\n"
+                                         "AT-0117.2: AP: Manual recovery started\n"
+                                         "AT-0117.2: AP: Restarted landing via DO_LAND_START: 7\n"),
+    "test.Plane.CompassLearnInFlight": ("AT-0039.2: COMPASS_OFS_X is now 1100.000000\n"
+                                        "AT-0039.2: Got parameter value (COMPASS_LEARN=3.000000)\n"
+                                        "AT-0039.2: Delaying 0.100000 seconds\nAT-0039.2: AP: CompassLearn: Initialised\n"
+                                        "AT-0039.2: AP: CompassLearn: Finished\n"),
+    "test.Plane.ExtPosRecordedOriginGPSConfigured": ("AT-0003.2: AP: EKF3 IMU0 origin set\n"
+                                                     "AT-0003.2: AP: EKF3 IMU1 origin set\n"
+                                                     "AT-0003.3: AP: Field Elevation Set: 585m\n"),
+    "test.Plane.DeadreckoningNoAirSpeed": ("AT-0321.0: Exception caught: GLOBAL_POSITION_INT diverged from simstate by "
+                                           "707.154274m (max=300.000000m\nAT-0321.0: AP: AHRS: DCM active\n"
+                                           "AT-0321.0: Drained 27 messages from mav (instantly)\n"
+                                           "AT-0321.0: AP: AHRS: EKF3 active\nAT-0322.0: set_parameters: ({})\n"),
+    "test.Plane.FenceRetRally": "".join(CIRCLING.format(60 + 0.3 * n, 92.59) for n in range(40)),
+}
+# Passing runs of each anchored test in $DETFIX_RUNS (control, stock, or the det board before the RED appeared): its
+# anchor must not be found in their logs
+PASSING_RUNS = {
+    "test.Plane.FenceEnableDisableAux": ["control-quiet-9222f279bf", "stock-quiet-74c45fc973",
+                                         "stock-quiet-74c45fc973-8d06e41e"],
+    "test.Plane.CompassLearnInFlight": ["control-quiet-9222f279bf", "stock-quiet-74c45fc973",
+                                        "stock-quiet-74c45fc973-8d06e41e"],
+    "test.Plane.ExtPosRecordedOriginGPSConfigured": ["control-quiet-9222f279bf"],
+    "test.Plane.DeadreckoningNoAirSpeed": [BOARD, "height-base-d7a5055dbd-1", "stock-quiet-74c45fc973"],
+    "test.Plane.FenceRetRally": ["stock-quiet-74c45fc973", "stock-quiet-74c45fc973-8d06e41e"],
+}
 
 
 def row(cls):
@@ -69,6 +101,11 @@ def row(cls):
 def failed(test, message):
     '''test's FAILED line for message, as autotest logs it.'''
     return f'FAILED: "{test.rsplit(".", 1)[1]} (d)": {message} (see /p)'
+
+
+def root_caused(test, message):
+    '''test's log with its root-cause lines (ANCHOR_LOGS, if it has any), then its FAILED line for message.'''
+    return ANCHOR_LOGS.get(test, "") + failed(test, message)
 
 
 def literal(pattern):
@@ -215,7 +252,7 @@ class ClassifyTest(unittest.TestCase):
         # with its KNOWN entry's signature gets the entry's class even when a control run passes by host timing, or
         # stock passes, so D2 does not fail on it. The signature is normalized, so other numbers still match
         for test, message in ROOT_CAUSED.items():
-            red = failed(test, message)
+            red = root_caused(test, message)
             for name, kwargs in (("both control runs pass", {"ctrl": PASSING}),
                                  ("one control run passes", {"ctrl": [("SUCCESS", ""), ("FAILURE", red)]}),
                                  ("control and stock pass", {"ctrl": PASSING, "stock": PASSING, "universe": True})):
@@ -233,7 +270,7 @@ class ClassifyTest(unittest.TestCase):
         # KNOWN unchanged, so a new failure is never masked
         drift, compass = "test.Plane.ExtPosIntermittentData", "test.Plane.CompassLearnInFlight"
         other = failed(drift, "NotAchievedException('Mode is FBWA, not MANUAL')")
-        negative = failed(compass, "NotAchievedException('parameter COMPASS_OFS_X want=5.000000 got=-12.5')")
+        negative = root_caused(compass, "NotAchievedException('parameter COMPASS_OFS_X want=5.000000 got=-12.5')")
         one_passes = [("SUCCESS", ""), ("FAILURE", other)]
         cases = [
             ("another message, a control run passes", drift, {"det": ("FAILURE", other), "ctrl": one_passes},
@@ -253,7 +290,7 @@ class ClassifyTest(unittest.TestCase):
         # KNOWN never applies to a RED that differs from its rerun, an ERROR or LOST row, or a replica defect: those
         # classes come first, even with the root-caused signature and passing control runs
         test = "test.Plane.CompassLearnInFlight"
-        red = failed(test, ROOT_CAUSED[test])
+        red = root_caused(test, ROOT_CAUSED[test])
         self.assertEqual(self.classify_one(test=test, det=("FAILURE", red), ctrl=PASSING).cls, "FORK-DEFECT")
         cases = [
             ("rerun state differs", {"rerun": ("SUCCESS", red)}, "DET-UNSTABLE"),
@@ -271,32 +308,60 @@ class ClassifyTest(unittest.TestCase):
 
     def test_unknown_red_with_passing_control_is_layer_defect(self):
         # D2 stays live for anything not root-caused: KNOWN is keyed by test, so a RED of a test with no entry is
-        # LAYER-DEFECT when a control run passes, even with an entry's signature
-        message = ROOT_CAUSED["test.Plane.FenceEnableDisableAux"]
-        self.assertEqual(self.classify_one(test="test.Plane.FenceEnableDisableAux",
-                                           det=("FAILURE", failed("test.Plane.FenceEnableDisableAux", message)),
-                                           ctrl=PASSING).cls, "FORK-BEHAVIOR")
+        # LAYER-DEFECT when a control run passes, even with an entry's signature and anchor
+        aux = "test.Plane.FenceEnableDisableAux"
+        message = ROOT_CAUSED[aux]
+        self.assertEqual(self.classify_one(test=aux, det=("FAILURE", root_caused(aux, message)), ctrl=PASSING).cls,
+                         "FORK-BEHAVIOR")
         for test in (X, "test.Plane.FenceDisableUnderAction"):
             with self.subTest(test):
-                r = self.classify_one(test=test, det=("FAILURE", failed(test, message)), ctrl=PASSING)
+                r = self.classify_one(test=test, det=("FAILURE", ANCHOR_LOGS[aux] + failed(test, message)), ctrl=PASSING)
                 self.assertEqual(r.cls, "LAYER-DEFECT")
                 self.assertEqual(classify.d2_d3([r]), (False, True))
 
+    def test_known_needs_its_anchor(self):
+        # K1: an entry with a root-cause anchor applies only when the RED's log holds it as well as the signature.
+        # Without it, or with only a near miss, the RED falls through: to LAYER-DEFECT when a control run passes
+        for test, message in list(ROOT_CAUSED.items()) + [("test.Plane.FenceRetRally", FENCE_RET_RALLY)]:
+            with self.subTest(test=test, case="no anchor"):
+                r = self.classify_one(test=test, det=("FAILURE", failed(test, message)), ctrl=PASSING)
+                self.assertEqual(r.cls, "LAYER-DEFECT")
+                self.assertEqual(classify.d2_d3([r]), (False, True))
+            with self.subTest(test=test, case="anchor"):
+                self.assertEqual(self.classify_one(test=test, det=("FAILURE", root_caused(test, message)),
+                                                   ctrl=PASSING).cls, classify.KNOWN[test][0])
+        aux, rally = "test.Plane.FenceEnableDisableAux", "test.Plane.FenceRetRally"
+        near = [
+            ("the fence breached before the landing, then disarmed", aux,
+             "AT-0044.3: AP: Polygon fence breached\nAT-0114.4: AP: Mission: 11 Land\nAT-0118.0: AP: Auto disarmed\n"
+             + failed(aux, ROOT_CAUSED[aux])),
+            ("29 circle samples below the window", rally,
+             "".join(CIRCLING.format(60 + 0.3 * n, 92.59) for n in range(29)) + failed(rally, FENCE_RET_RALLY)),
+            ("30 samples broken by one inside the window", rally,
+             "".join(CIRCLING.format(60 + 0.3 * n, 95.20 if n == 15 else 92.59) for n in range(30))
+             + failed(rally, FENCE_RET_RALLY)),
+        ]
+        for name, test, red in near:
+            with self.subTest(test=test, case=name):
+                self.assertEqual(self.classify_one(test=test, det=("FAILURE", red), ctrl=PASSING).cls, "LAYER-DEFECT")
+
     def test_known_table(self):
-        # every entry has a pass-list class (never one D2 or D3 fails on), and a why that gives its root cause and
-        # source in at most 160 characters
-        for test, (cls, why, pattern) in classify.KNOWN.items():
+        # every entry has a pass-list class (never one D2 or D3 fails on), a why that gives its root cause and source
+        # in at most 160 characters, and a pattern no looser than its signature; the entries ANCHOR_LOGS names carry
+        # an anchor (K1), and only they do
+        for test, (cls, why, pattern, *anchor) in classify.KNOWN.items():
             with self.subTest(test):
                 self.assertTrue(proof.FULL_TEST.fullmatch(test))
                 self.assertIn(cls, ("FORK-BEHAVIOR", "FORK-DEFECT", "TEST-DEFECT", "STOCK-ALSO-FAILS"))
                 self.assertLessEqual(len(why), 160)
                 self.assertRegex(why, r"\(.*(t28-[\w-]+\.md|RT-\d+).*\)$")
                 self.assertIsNotNone(literal(pattern), "a pattern holds only its signature's text")
+                self.assertEqual(len(anchor), 1 if test in ANCHOR_LOGS else 0)
 
     def test_known_patterns_match_their_evidence(self):
         # Each KNOWN entry's pattern is its RED's normalized signature in the run it was taken from (EVIDENCE, in
-        # $DETFIX_RUNS), no looser: the RED is a FAILURE there, the pattern's one string is that signature, and the
-        # entry applies to it. A missing run or log is an error, never a skip
+        # $DETFIX_RUNS), no looser: the RED is a FAILURE there, the pattern's one string is that signature, its
+        # anchor (if any) is in that log, and the entry applies to it. A missing run or log is an error, never a skip
         runs = os.environ.get("DETFIX_RUNS") or replica.DEFAULT_RUNS
         self.assertEqual(sorted(EVIDENCE), sorted(classify.KNOWN))
         for test, run in sorted(EVIDENCE.items()):
@@ -304,10 +369,27 @@ class ClassifyTest(unittest.TestCase):
                 path = os.path.join(runs, run)
                 self.assertEqual(proof.read_verdicts(path)[test].state, "FAILURE")
                 with open(os.path.join(path, "tests", proof.family_name(test), "test.log"), encoding="latin-1") as f:
-                    sig = classify.signature(f.read())
-                cls, why, pattern = classify.KNOWN[test]
+                    log = f.read()
+                sig = classify.signature(log)
+                cls, why, pattern, *anchor = classify.KNOWN[test]
                 self.assertEqual(literal(pattern), classify.normalize(sig))
-                self.assertEqual(classify._known(test, sig), (cls, why))
+                for rx in anchor:
+                    self.assertRegex(log, re.compile(rx, re.M))
+                self.assertEqual(classify._known(test, sig, log), (cls, why))
+
+    def test_anchors_miss_passing_runs(self):
+        # K1: an anchor names the root cause, so a passing run of the same test (PASSING_RUNS, in $DETFIX_RUNS) never
+        # holds it. A missing run or log is an error, never a skip
+        runs = os.environ.get("DETFIX_RUNS") or replica.DEFAULT_RUNS
+        self.assertEqual(sorted(PASSING_RUNS), sorted(ANCHOR_LOGS))
+        for test, passing in sorted(PASSING_RUNS.items()):
+            anchor = classify.KNOWN[test][3]
+            for run in passing:
+                with self.subTest(test=test, run=run):
+                    path = os.path.join(runs, run)
+                    self.assertEqual(proof.read_verdicts(path)[test].state, "SUCCESS")
+                    with open(os.path.join(path, "tests", proof.family_name(test), "test.log"), encoding="latin-1") as f:
+                        self.assertNotRegex(f.read(), re.compile(anchor, re.M))
 
     def test_no_log(self):
         # C1: stock runs without a test.log reach the "no log" placeholder on that side, a det failure message
