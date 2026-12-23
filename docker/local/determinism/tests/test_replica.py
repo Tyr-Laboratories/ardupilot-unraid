@@ -258,6 +258,17 @@ class ReplicaTest(unittest.TestCase):
         os.makedirs(os.path.join(runs, "chk-aaaaaaaaaa-9"))   # a local directory the service does not list
         self.main(*check)
         self.assertEqual(self.api.posts()[-1][1]["batch_id"], "chk-aaaaaaaaaa-10")
+        # I3 (RT-191): with no DETFIX_DESK, check delivers into the repo folder's deliveries, never the Desktop
+        self.assertEqual(replica.DEFAULT_DESK, "/Users/jforbes/Documents/Development.nosync/ardupilot-starnav-extpos/"
+                                               ".claude/fc-pm-artifacts/determinism-fix/deliveries")
+        self.assertNotIn("Desktop", replica.DEFAULT_DESK)
+        fallback = os.path.join(self.tmp, "default-desk")
+        with mock.patch.dict(os.environ), mock.patch.object(replica, "DEFAULT_DESK", fallback):
+            del os.environ["DETFIX_DESK"]
+            rc, out, _ = self.main(*check)
+        self.assertTrue(out.endswith(f"delivered: {fallback}/chk-aaaaaaaaaa-11\n"), out)
+        self.assertTrue(os.path.isfile(os.path.join(fallback, "chk-aaaaaaaaaa-11", "GREEN", "Plane.A.BIN")))
+        self.assertFalse(os.path.exists(os.path.join(desk, "chk-aaaaaaaaaa-11")))
 
     def test_wait_ready(self):
         self.api.status = [{"repo_exists": False}, {"repo_exists": False}]

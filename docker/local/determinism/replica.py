@@ -50,7 +50,8 @@ REMOTE = "tyr-laboratories"
 DEFAULT_REF = "fcpm/determinism-fix-20261216"
 DEFAULT_WORKTREE = "/Users/jforbes/Documents/Development.nosync/ardupilot-starnav-extpos/.claude/worktrees/determinism-fix"
 DEFAULT_RUNS = "/Users/jforbes/Documents/Development.nosync/detfix-proof"
-DEFAULT_DESK = "/Users/jforbes/Desktop/determinism-fix"
+DEFAULT_DESK = ("/Users/jforbes/Documents/Development.nosync/ardupilot-starnav-extpos/"
+                ".claude/fc-pm-artifacts/determinism-fix/deliveries")
 RESULTS_DIR = "/data/autotest-results"
 WORKTREES_DIR = "/data/autotest-workdir/worktrees"
 POLL_S = 5

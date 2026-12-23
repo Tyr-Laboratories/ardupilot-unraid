@@ -11,7 +11,7 @@ and flake8 run goes through `devbox.sh`.
 | `DETFIX_WORKTREE` | `/Users/jforbes/Documents/Development.nosync/ardupilot-starnav-extpos/.claude/worktrees/determinism-fix` |
 | `DETFIX_BUILD_VOLUME` | `detfix-build`, for the default `DETFIX_WORKTREE` only (see devbox.sh) |
 | `DETFIX_RUNS` | `/Users/jforbes/Documents/Development.nosync/detfix-proof` |
-| `DETFIX_DESK` | `/Users/jforbes/Desktop/determinism-fix` |
+| `DETFIX_DESK` | `/Users/jforbes/Documents/Development.nosync/ardupilot-starnav-extpos/.claude/fc-pm-artifacts/determinism-fix/deliveries` (the repo folder, never the Desktop: RT-191) |
 
 Long commands (image builds, full builds, `gtests.sh`, `replica.py check` and
 `run --wait`) can outlast a 600 s foreground shell: run them in the background,
