@@ -33,8 +33,8 @@ gate fails on any difference compare.py reports (any compare error is
 "cannot compare"), a run that exited 1 or recorded a load problem (its load
 was not as its profile says), any ERROR or LOST row in either run, any sample
 test whose verdict in either run is not its pinned one, any test a run lacks
-or holds beyond the sample, and any plant that ran on the hostile replica, pymavlink's or the user site's (a missing plant or
-load record counts too).
+or holds beyond the sample, and any plant that ran on the hostile replica,
+pymavlink's or the user site's (a missing plant or load record counts too).
 
 Verdicts are pinned because two profiles can agree on a failure: a harness or
 SITL-HAL change that makes a sample test fail early in both would match

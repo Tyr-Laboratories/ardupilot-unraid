@@ -62,6 +62,7 @@ EVIDENCE = dict.fromkeys(["test.Plane." + name for name in (
     "test.Plane.DeadreckoningNoAirSpeed": "height-8d516134dd-1",
 }
 FENCE_RET_RALLY = "AutoTestTimeoutException('Failed to attain Altitude want 615.14, reached 910.49')"
+QASSIST_SERVO = "AT-0141.2: SERVO_OUTPUT_RAW.servo5_raw got=1000 gt want=1100\n" * 3
 CIRCLING = "AT-{:06.1f}: wait-circling: got-r={} want-r=100 avg-r=92.58 off t=0.59/5 want-a=180.0 got-a=\n"
 # The entries that must carry a root-cause log anchor (fix round 1, K1), each with the lines of its evidence log
 # (EVIDENCE) that hold the root cause, ahead of its FAILED line
@@ -85,12 +86,13 @@ ANCHOR_LOGS = {
                                            "AT-0321.0: Drained 27 messages from mav (instantly)\n"
                                            "AT-0321.0: AP: AHRS: EKF3 active\nAT-0322.0: set_parameters: ({})\n"),
     "test.Plane.FenceRetRally": "".join(CIRCLING.format(60 + 0.3 * n, 92.59) for n in range(40)),
-    # the second angle-assist step passes (its Angle assist and Transition lines); the third waits 30 s for servo 5
-    # above 1100 and gets no Angle assist
+    # the second angle-assist step passes (its Angle assist and Transition lines); the third, the pitch-up one that is
+    # root-caused (it prints "Trying to pitch down hard"), waits 30 s for servo 5 above 1100 and gets no Angle assist
     "test.QuadPlane.QAssist": ("AT-0119.6: Waiting for qassist (angle) to kick in\nAT-0120.9: AP: Angle assist r=0 p=-37\n"
                                "AT-0120.9: AP: Transition started airspeed 28.1\n"
+                               "AT-0141.0: Trying to pitch down hard\nAT-0141.1: RC values good\n"
                                "AT-0141.1: Waiting for qassist (angle) to kick in\n"
-                               + "AT-0141.2: SERVO_OUTPUT_RAW.servo5_raw got=1000 gt want=1100\n" * 3),
+                               + QASSIST_SERVO),
 }
 FINAL = "det-quiet-f3b5cb7acd"     # the Step 7 board at the final head
 # Each anchored entry's second evidence log: its RED on the final board, where the harness prints some lines in
@@ -369,7 +371,25 @@ class ClassifyTest(unittest.TestCase):
             # the same wait_servo_channel_value text from another of QAssist's waits: the angle step passed
             # (its Angle assist line), or it is not an angle step at all
             ("a later wait after the angle step passed", qassist,
-             ANCHOR_LOGS[qassist].split("AT-0141.1")[0] + "AT-0122.5: Checking qassist stops\n"
+             ANCHOR_LOGS[qassist].split("AT-0141.0")[0] + "AT-0122.5: Checking qassist stops\n"
+             + failed(qassist, ROOT_CAUSED[qassist])),
+            # the roll and pitch-down angle-assist waits (quadplane.py:912 and :944) print the same wait line and
+            # servo samples as the root-caused pitch-up one (:984), and stock passes them through a real Angle assist,
+            # not host latency: a failure there is not the root cause
+            ("the roll angle-assist wait", qassist,
+             "AT-0107.4: Killing aileron servo output to force qassist to help\n"
+             "AT-0107.5: Trying to roll over hard the other way\n"
+             "AT-0107.8: Waiting for qassist (angle) to kick in\n" + QASSIST_SERVO
+             + failed(qassist, ROOT_CAUSED[qassist])),
+            ("the pitch-down angle-assist wait", qassist,
+             "AT-0119.4: Killing elevator servo output to force qassist to help\n"
+             "AT-0119.5: Trying to pitch up hard\n"
+             "AT-0119.6: Waiting for qassist (angle) to kick in\n" + QASSIST_SERVO
+             + failed(qassist, ROOT_CAUSED[qassist])),
+            ("an angle wait after the pitch-up one passed", qassist,
+             "AT-0141.0: Trying to pitch down hard\nAT-0141.1: RC values good\n"
+             "AT-0141.5: Waiting for qassist (angle) to kick in\nAT-0143.0: AP: Angle assist r=0 p=-37\n"
+             "AT-0150.0: Waiting for qassist (angle) to kick in\n" + QASSIST_SERVO
              + failed(qassist, ROOT_CAUSED[qassist])),
             ("the non-angle wait", qassist,
              "AT-0092.3: Waiting for qassist to kick in\n" + failed(qassist, ROOT_CAUSED[qassist])),

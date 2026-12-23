@@ -87,13 +87,13 @@ INTENTIONAL = {"test.Plane.SpinRealDynamicsDemonstration"}
 # (/Users/jforbes/Documents/Development.nosync/ardupilot-starnav-extpos). An
 # entry applies only when the RED's normalized signature fully matches its
 # pattern, which is that signature in the run it was recorded from
-# (tests/test_classify.py EVIDENCE), no looser. An entry also has an anchor
-# when its control or stock run could pass by host timing, or when its
-# signature is only a symptom shared by several waits of the same test: a
-# regex searched (re.M; (?s) to span lines in order) in the RED's log for the
-# root cause's own text, found in its evidence log and in no passing run of
-# the test (tests/test_classify.py PASSING_RUNS). The other entries have none:
-# their control runs failed in all 5 recorded runs, so KNOWN hides no
+# (tests/test_classify.py EVIDENCE), no looser. An entry whose control or
+# stock run could pass by host timing also has an anchor, and needs it most
+# when its signature is only a symptom shared by several waits of the same
+# test: a regex searched (re.M; (?s) to span lines in order) in the RED's log
+# for the root cause's own text, found in its evidence log and in no passing
+# run of the test (tests/test_classify.py PASSING_RUNS). The other entries have
+# none: their control runs failed in all 5 recorded runs, so KNOWN hides no
 # LAYER-DEFECT there.
 KNOWN = {
     "test.Plane.MainFlight": (
@@ -236,8 +236,11 @@ KNOWN = {
         "the angle-assist step passes at stock only via an incidental speed assist that host latency sets "
         "(t28-evidence/t28-inv-D.md #6)",
         r"NotAchievedException\('Channel value condition not met'\)",
-        # an angle-assist wait with no Angle assist, Transition or later qassist wait between it and the FAILED line
-        r'Waiting for qassist \(angle\) to kick in\n'
+        # the pitch-up angle-assist wait, the one root-caused: after the subtest's own "Trying to pitch down hard"
+        # line, with no other qassist wait, Angle assist or Transition between it and the FAILED line. The roll and
+        # pitch-down waits print the same wait line, and stock passes them through a real Angle assist
+        r'Trying to pitch down hard\n(?:(?![^\n]*Waiting for qassist)[^\n]*\n)*?'
+        r'[^\n]*Waiting for qassist \(angle\) to kick in\n'
         r'(?:(?![^\n]*(?:Transition started|Angle assist|Waiting for qassist))[^\n]*\n)*[^\n]*FAILED: "QAssist'),
     "test.Plane.DeadreckoningNoAirSpeed": (
         "STOCK-ALSO-FAILS",
