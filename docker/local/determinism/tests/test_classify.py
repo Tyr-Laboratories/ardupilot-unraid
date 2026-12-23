@@ -1,7 +1,9 @@
 # AP_FLAKE8_CLEAN
 '''
 Unit tests for classify.py, on run directories in the run-dir layout (H39)
-written with test_compare's make_run.
+written with test_compare's make_run. test_known_patterns_match_their_evidence
+also reads the evidence runs of the KNOWN entries in $DETFIX_RUNS (default
+replica.DEFAULT_RUNS), and errors without them.
 
     python3 -m unittest discover -s docker/local/determinism/tests -t docker/local/determinism -p test_classify.py
 '''
@@ -10,10 +12,13 @@ import contextlib
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 
 import classify
+import proof
+import replica
 from tests.test_compare import ID, make_run
 
 X = "test.Plane.X"
@@ -30,10 +35,48 @@ BIN = {"00000001.BIN": b"x"}    # every det and rerun test has this one BIN, so 
 CTRL = "331c156c7c5a26aa52507e91ec34b019ac169999"
 STOCK = "74c45fc973e12f10e8c74ca0111c9965d91e7efa"
 UNIVERSE = {"test.Plane.StockOnly"}    # a valid stock universe that holds none of the REDs below
+PASSING = [("SUCCESS", ""), ("SUCCESS", "")]
+# Root-caused REDs whose free-running control passes, or likely would, by host timing (RT-182), each with the
+# failure message of its evidence run (EVIDENCE)
+ROOT_CAUSED = {
+    "test.Plane.FenceEnableDisableAux": "AutoTestTimeoutException('Failed to DISARM within 60.000000s')",
+    "test.Plane.CompassLearnInFlight": "NotAchievedException('parameter COMPASS_OFS_X want=5.000000 got=457.075867')",
+    "test.Plane.ExtPosRecordedOriginGPSConfigured":
+        "NotAchievedException('recorded origin never loaded with GPS configured but hardware absent (#28)')",
+    "test.Plane.DeadreckoningNoAirSpeed":
+        "NotAchievedException('GLOBAL_POSITION_INT diverged from simstate by 707.154274m (max=300.000000m')",
+}
+DRIFT = "NotAchievedException('Drift 36.5m in 2s dropout 3 cycles cycle 1')"     # ExtPosIntermittentData's
+BOARD = "det-quiet-9222f279bf"
+# The run in $DETFIX_RUNS each KNOWN entry's pattern was taken from: the board, except AUTOTUNE, whose failure changed
+# with its repair, and DeadreckoningNoAirSpeed, which first failed after the height-check port
+EVIDENCE = dict.fromkeys(["test.Plane." + name for name in (
+    "MainFlight", "GuidedAttitudeNoGPS", "SetHomeAltChange", "AutoLandMode", "FenceRetRally", "DO_CHANGE_SPEED",
+    "ADSBResumeActionResumeLoiter", "TestRCCamera", "FenceNoFenceReturnPoint", "FenceNoFenceReturnPointInclusion",
+    "MAV_CMD_NAV_LOITER_TURNS_zero_turn", "TakeoffTakeoff3", "FenceEnableDisableAux", "ScriptedArmingChecksApplet",
+    "PitotBlockage", "Hirth", "MegaSquirt", "Soaring", "CompassLearnInFlight", "ExtPosRecordedOriginGPSConfigured",
+    "DO_CHANGE_ALTITUDE", "WindMessageSpeed", "FRSkyPassThroughSensorIDs", "ExtPosIntermittentData",
+    "ExtPosTimeoutNoLyingSnap")] + ["test.QuadPlane.QAssist"], BOARD) | {
+    "test.Plane.AUTOTUNE": "repair-4cb3df577a-1",
+    "test.Plane.DeadreckoningNoAirSpeed": "height-8d516134dd-1",
+}
 
 
 def row(cls):
     return classify.ClassRow("test.Plane.T", "FAILURE", "FAILURE", "FAILURE/FAILURE", "-", cls, "", "", "", "")
+
+
+def failed(test, message):
+    '''test's FAILED line for message, as autotest logs it.'''
+    return f'FAILED: "{test.rsplit(".", 1)[1]} (d)": {message} (see /p)'
+
+
+def literal(pattern):
+    '''The one string pattern matches when it holds only plain characters and backslash-escaped punctuation; None
+    when it holds any other construct, so it could match more.'''
+    if not re.fullmatch(r"(?:[^\\.^$*+?{}\[\]|()]|\\\W)*", pattern):
+        return None
+    return re.sub(r"\\(.)", r"\1", pattern)
 
 
 class ClassifyTest(unittest.TestCase):
@@ -85,7 +128,8 @@ class ClassifyTest(unittest.TestCase):
             ("det ERROR", {"det": ("ERROR", F)}, "INFRA"),
             ("intentional", {"test": "test.Plane.SpinRealDynamicsDemonstration"}, "INTENTIONAL"),
             ("rerun state differs", {"rerun": ("SUCCESS", F)}, "DET-UNSTABLE"),
-            ("known", {"test": "test.Plane.ExtPosIntermittentData"}, "TEST-DEFECT"),
+            ("known", {"test": "test.Plane.ExtPosIntermittentData",
+                       "det": ("FAILURE", failed("test.Plane.ExtPosIntermittentData", DRIFT))}, "TEST-DEFECT"),
             ("ASPB", {"det": ("FAILURE", F + "\nUndocumented message: ASPB"), "stock": [("SUCCESS", ""), ("SUCCESS", "")],
                       "universe": True}, "FORK-DEFECT"),
             # terrain progress lines are not the terrain failure (I1): the normal rules apply
@@ -165,6 +209,105 @@ class ClassifyTest(unittest.TestCase):
                                   ("not a stock test", {}, "FORK-ONLY-FAILS")):
             with self.subTest(name):
                 self.assertEqual(self.classify_one(test="test.Plane.TerrainRally", det=("FAILURE", red), **kwargs).cls, cls)
+
+    def test_known_before_control(self):
+        # RT-182: a free-running control or stock verdict counts only with a root cause. A root-caused RED that fails
+        # with its KNOWN entry's signature gets the entry's class even when a control run passes by host timing, or
+        # stock passes, so D2 does not fail on it. The signature is normalized, so other numbers still match
+        for test, message in ROOT_CAUSED.items():
+            red = failed(test, message)
+            for name, kwargs in (("both control runs pass", {"ctrl": PASSING}),
+                                 ("one control run passes", {"ctrl": [("SUCCESS", ""), ("FAILURE", red)]}),
+                                 ("control and stock pass", {"ctrl": PASSING, "stock": PASSING, "universe": True})):
+                with self.subTest(test=test, case=name):
+                    r = self.classify_one(test=test, det=("FAILURE", red), **kwargs)
+                    self.assertEqual((r.cls, r.why), classify.KNOWN[test][:2])
+                    self.assertEqual(classify.d2_d3([r]), (True, True))
+        drift = failed("test.Plane.ExtPosIntermittentData", DRIFT.replace("36.5m in 2s", "81.0m in 5s"))
+        self.assertEqual(self.classify_one(test="test.Plane.ExtPosIntermittentData", det=("FAILURE", drift),
+                                           ctrl=PASSING).cls, "TEST-DEFECT")
+
+    def test_known_needs_its_signature(self):
+        # An entry applies only while the RED fails with its root-caused signature. The same test failing another
+        # way, with a sign its signature does not have, or with no failure message falls through to the rules below
+        # KNOWN unchanged, so a new failure is never masked
+        drift, compass = "test.Plane.ExtPosIntermittentData", "test.Plane.CompassLearnInFlight"
+        other = failed(drift, "NotAchievedException('Mode is FBWA, not MANUAL')")
+        negative = failed(compass, "NotAchievedException('parameter COMPASS_OFS_X want=5.000000 got=-12.5')")
+        one_passes = [("SUCCESS", ""), ("FAILURE", other)]
+        cases = [
+            ("another message, a control run passes", drift, {"det": ("FAILURE", other), "ctrl": one_passes},
+             "LAYER-DEFECT"),
+            ("another message, control fails", drift, {"det": ("FAILURE", other)}, "FORK-ONLY-FAILS"),
+            ("another message, stock passes", drift, {"det": ("FAILURE", other), "stock": PASSING, "universe": True},
+             "FORK-BEHAVIOR"),
+            ("no failure message, control fails", drift, {"det": ("FAILURE", "no message")}, "FORK-ONLY-FAILS"),
+            ("a negative offset, a control run passes", compass, {"det": ("FAILURE", negative), "ctrl": PASSING},
+             "LAYER-DEFECT"),
+        ]
+        for name, test, kwargs, cls in cases:
+            with self.subTest(name):
+                self.assertEqual(self.classify_one(test=test, **kwargs).cls, cls)
+
+    def test_det_unstable_and_infra_win_over_known(self):
+        # KNOWN never applies to a RED that differs from its rerun, an ERROR or LOST row, or a replica defect: those
+        # classes come first, even with the root-caused signature and passing control runs
+        test = "test.Plane.CompassLearnInFlight"
+        red = failed(test, ROOT_CAUSED[test])
+        self.assertEqual(self.classify_one(test=test, det=("FAILURE", red), ctrl=PASSING).cls, "FORK-DEFECT")
+        cases = [
+            ("rerun state differs", {"rerun": ("SUCCESS", red)}, "DET-UNSTABLE"),
+            ("no BIN in either run", {"bins": {}}, "DET-UNSTABLE"),
+            ("det ERROR", {"det": ("ERROR", red)}, "INFRA"),
+            ("det LOST", {"det": ("LOST", red)}, "INFRA"),
+            ("a replica defect", {"det": ("FAILURE", "Element 'superseded': This element is not expected\n" + red)},
+             "INFRA"),
+        ]
+        for name, kwargs, cls in cases:
+            with self.subTest(name):
+                r = self.classify_one(test=test, **{"det": ("FAILURE", red), "ctrl": PASSING, **kwargs})
+                self.assertEqual(r.cls, cls)
+                self.assertEqual(classify.d2_d3([r]), (True, False))
+
+    def test_unknown_red_with_passing_control_is_layer_defect(self):
+        # D2 stays live for anything not root-caused: KNOWN is keyed by test, so a RED of a test with no entry is
+        # LAYER-DEFECT when a control run passes, even with an entry's signature
+        message = ROOT_CAUSED["test.Plane.FenceEnableDisableAux"]
+        self.assertEqual(self.classify_one(test="test.Plane.FenceEnableDisableAux",
+                                           det=("FAILURE", failed("test.Plane.FenceEnableDisableAux", message)),
+                                           ctrl=PASSING).cls, "FORK-BEHAVIOR")
+        for test in (X, "test.Plane.FenceDisableUnderAction"):
+            with self.subTest(test):
+                r = self.classify_one(test=test, det=("FAILURE", failed(test, message)), ctrl=PASSING)
+                self.assertEqual(r.cls, "LAYER-DEFECT")
+                self.assertEqual(classify.d2_d3([r]), (False, True))
+
+    def test_known_table(self):
+        # every entry has a pass-list class (never one D2 or D3 fails on), and a why that gives its root cause and
+        # source in at most 160 characters
+        for test, (cls, why, pattern) in classify.KNOWN.items():
+            with self.subTest(test):
+                self.assertTrue(proof.FULL_TEST.fullmatch(test))
+                self.assertIn(cls, ("FORK-BEHAVIOR", "FORK-DEFECT", "TEST-DEFECT", "STOCK-ALSO-FAILS"))
+                self.assertLessEqual(len(why), 160)
+                self.assertRegex(why, r"\(.*(t28-[\w-]+\.md|RT-\d+).*\)$")
+                self.assertIsNotNone(literal(pattern), "a pattern holds only its signature's text")
+
+    def test_known_patterns_match_their_evidence(self):
+        # Each KNOWN entry's pattern is its RED's normalized signature in the run it was taken from (EVIDENCE, in
+        # $DETFIX_RUNS), no looser: the RED is a FAILURE there, the pattern's one string is that signature, and the
+        # entry applies to it. A missing run or log is an error, never a skip
+        runs = os.environ.get("DETFIX_RUNS") or replica.DEFAULT_RUNS
+        self.assertEqual(sorted(EVIDENCE), sorted(classify.KNOWN))
+        for test, run in sorted(EVIDENCE.items()):
+            with self.subTest(test):
+                path = os.path.join(runs, run)
+                self.assertEqual(proof.read_verdicts(path)[test].state, "FAILURE")
+                with open(os.path.join(path, "tests", proof.family_name(test), "test.log"), encoding="latin-1") as f:
+                    sig = classify.signature(f.read())
+                cls, why, pattern = classify.KNOWN[test]
+                self.assertEqual(literal(pattern), classify.normalize(sig))
+                self.assertEqual(classify._known(test, sig), (cls, why))
 
     def test_no_log(self):
         # C1: stock runs without a test.log reach the "no log" placeholder on that side, a det failure message

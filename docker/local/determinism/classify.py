@@ -25,11 +25,13 @@ Classes, the first that applies:
   INFRA             ERROR (or LOST) in --det, or its log shows a known
                     defect of the replica's own environment (REPLICA_DEFECTS)
   INTENTIONAL       a standing intentional failure (RT-109)
+  KNOWN's class     a root-caused verdict (KNOWN): FORK-BEHAVIOR, FORK-DEFECT,
+                    TEST-DEFECT or STOCK-ALSO-FAILS, only when the RED's
+                    normalized signature matches the entry's pattern
   UNEXPLAINED       a test whose control and stock runs give no usable
                     comparison (NO_CREDIT)
   LAYER-DEFECT      a control run passes it: it passes free-running at the base
   UNEXPLAINED       fewer than 2 control results
-  TEST-DEFECT       a fork-owned test whose check is wrong (KNOWN)
   FORK-DEFECT       a known fork defect in its log (RULES)
   then, for a test in the stock universe:
   UNEXPLAINED       fewer than 2 stock results
@@ -44,6 +46,13 @@ replaced by #; a log with no failure message ("no log", "no FAILED line")
 has no signature, so it matches nothing. D2 fails on any LAYER-DEFECT; D3 on
 any DET-UNSTABLE, INFRA or UNEXPLAINED. There is no ENV class: a RED caused by
 the replica's environment is a defect to fix, never a label (RT-161/162).
+KNOWN comes before the control and stock rules because free-running control
+and stock lanes are host-influenced by design, so their verdicts count only
+with a root cause (RT-182): a root-caused RED keeps its recorded class even
+when a control run passes by host timing. An entry applies only while the RED
+fails with the signature its root cause was recorded with; a RED that fails
+another way, or without a failure message, falls through to the rules after
+KNOWN, so a new failure is never masked.
 
 Built on FC-PM's rebase-4.7.3-tools/classify.py (INTENTIONAL, KNOWN, RULES
 without the old layer's stall rules, FAIL_RE, STEP_RE, signature).
@@ -62,14 +71,138 @@ import proof
 
 INTENTIONAL = {"test.Plane.SpinRealDynamicsDemonstration"}
 
-# Per-test verdicts established by log analysis (evidence in the baseline README).
+# Root-caused verdicts, which count ahead of the control and stock runs
+# (RT-182): test -> (class, why, signature pattern). The why gives the root
+# cause and its source, a ruling or a report of FC-PM's T28 investigation
+# (.superpowers/sdd/plan-20261216/t28-*.md). An entry applies only when the
+# RED's normalized signature fully matches its pattern, which is that
+# signature in the run it was recorded from (tests/test_classify.py
+# EVIDENCE), no looser.
 KNOWN = {
+    "test.Plane.MainFlight": (
+        "FORK-BEHAVIOR",
+        "RT-15 stall 14.5 turns on stock stall prevention, capping the 60 deg bank below 20.5 m/s IAS (t28-inv-B.md #1)",
+        r"NotAchievedException\('roll-over: Failed to hold set attitude'\)"),
+    "test.Plane.GuidedAttitudeNoGPS": (
+        "FORK-BEHAVIOR",
+        "RT-15 stall 14.5: the same stall-prevention bank cap in set_attitude_target's roll-over (t28-inv-B.md #2)",
+        r"NotAchievedException\('roll-over: Failed to hold set attitude'\)"),
+    "test.Plane.SetHomeAltChange": (
+        "FORK-BEHAVIOR",
+        "RT-15 min 16/max 45: FBWB at half stick asks 30.5 m/s, and TECS trades height for it (t28-inv-B.md #5)",
+        r"AutoTestTimeoutException\('Failed to attain Altitude want #, reached #'\)"),
+    "test.Plane.AutoLandMode": (
+        "FORK-BEHAVIOR",
+        "RT-15 cruise 18: AUTOLAND from 6.3 km takes 398.8 s to its approach, so it cannot disarm in 400 s (t28-inv-B.md #8)",
+        r"AutoTestTimeoutException\('Failed to DISARM within #s'\)"),
+    "test.Plane.FenceRetRally": (
+        "FORK-BEHAVIOR",
+        "RT-15 cruise 18: the GUIDED loiter flies 92-95 m, not 100+-5, and a stock rally bug keeps it climbing "
+        "(t28-inv-B.md #4)",
+        r"AutoTestTimeoutException\('Failed to attain Altitude want #, reached #'\)"),
+    "test.Plane.DO_CHANGE_SPEED": (
+        "FORK-BEHAVIOR",
+        "RT-15 cruise 18: the test hard-codes stock cruise 22 (t28-inv-C.md #1)",
+        r"AutoTestTimeoutException\('Failed to attain airspeed between # and #, reached #'\)"),
+    "test.Plane.ADSBResumeActionResumeLoiter": (
+        "FORK-BEHAVIOR",
+        "RT-15 cruise 18 shrinks the L1 loiter offset: it circles at 92.5 m against 95-105 (t28-inv-C.md #2)",
+        r"AutoTestTimeoutException\('Did not get onto circle'\)"),
+    "test.Plane.TestRCCamera": (
+        "FORK-BEHAVIOR",
+        "RT-15 cruise 18: the steady circle is 92.2-92.5 m against 95-105 (t28-inv-C.md #3)",
+        r"AutoTestTimeoutException\('Did not get onto circle'\)"),
+    "test.Plane.FenceNoFenceReturnPoint": (
+        "FORK-BEHAVIOR",
+        "RT-15 cruise 18: the fence-return circle is 87.8-87.9 m against 90-110 (t28-inv-C.md #4)",
+        r"AutoTestTimeoutException\('Failed to attain Distance want #, reached #'\)"),
+    "test.Plane.FenceNoFenceReturnPointInclusion": (
+        "FORK-BEHAVIOR",
+        "RT-15 cruise 18: the fence-return circle is 87.83-87.86 m against 90-110 (t28-inv-C.md #5)",
+        r"AutoTestTimeoutException\('Failed to attain Distance want #, reached #'\)"),
+    "test.Plane.MAV_CMD_NAV_LOITER_TURNS_zero_turn": (
+        "FORK-BEHAVIOR",
+        "RT-15 cruise 18 turns tighter after the last waypoint: closest 20.95 m against 10-20 (t28-inv-C.md #6)",
+        r"AutoTestTimeoutException\('Failed to attain Distance want #, reached #'\)"),
+    "test.Plane.TakeoffTakeoff3": (
+        "FORK-BEHAVIOR",
+        "models/plane.parm fork rows (RT-15/106/107, GREEN-2) overshoot the takeoff to 107.5 m (t28-inv-C.md #7)",
+        r"AutoTestTimeoutException\('Failed to attain Altitude want #, reached #'\)"),
+    "test.Plane.FenceEnableDisableAux": (
+        "FORK-BEHAVIOR",
+        "RT-15 max 45 at full stick: the 33 m/s landing turn crosses the fence; control passes by 0.1-0.64 m "
+        "(t28-inv-D.md #3)",
+        r"AutoTestTimeoutException\('Failed to DISARM within #s'\)"),
+    "test.Plane.ScriptedArmingChecksApplet": (
+        "FORK-BEHAVIOR",
+        "RT-15 cruise 18: SCALING_SPEED 15 is within 20% of it, so no 'fail: Scaling spd' (t28-inv-D.md #5)",
+        r'NotAchievedException\("Did not see failure-to-arm messages \(seen_statustext=False '
+        r'''expected_statustext='fail: Scaling spd' seen_command_ack=True\)"\)'''),
+    "test.Plane.PitotBlockage": (
+        "FORK-BEHAVIOR",
+        "RT-32 airspeed health on TAS: the 70% pitot stays inside ARSPD_WIND_MAX, re-enabled at 99.9 s (t28-inv-D.md #7)",
+        r"NotAchievedException\('Fault Sensor Re-Enabled'\)"),
+    "test.Plane.AUTOTUNE": (
+        "FORK-BEHAVIOR",
+        "fork pitot fix b99fdd751a without upstream's SCALING_SPEED 15.8 test change: FF +5.4%/+6.2% "
+        "(t28-repair-tests-report.md)",
+        r"ValueError\('RLL_RATE_FF expected # \+/- #% \(# to #\) got # with #% error'\)"),
+    "test.Plane.Hirth": (
+        "FORK-DEFECT",
+        "SITL EFI sim stores negative floats in uint16_t (SIM_EFI_Hirth.cpp:213,247-248): FE_INVALID on arm64, stock too "
+        "(t28-inv-A.md #1)",
+        r"SITLPanic\('FPE: INVALID at park, sim time # us'\)"),
+    "test.Plane.MegaSquirt": (
+        "FORK-DEFECT",
+        "SITL EFI sim stores a negative rpm in uint16_t (SIM_EFI_MegaSquirt.cpp:48): FE_INVALID on arm64, stock too "
+        "(t28-inv-A.md #2)",
+        r"SITLPanic\('FPE: INVALID at park, sim time # us'\)"),
+    "test.Plane.Soaring": (
+        "FORK-DEFECT",
+        "RT-15 stall 14.5 in models/plane.parm leaks into the plane-soaring glider (min 8, cruise 9) (t28-inv-D.md #4)",
+        r"WaitModeTimeout\('Did not change mode'\)"),
+    "test.Plane.CompassLearnInFlight": (
+        "FORK-DEFECT",
+        "stock AP_Compass race: learning mixes samples from both offsets; lockstep's 20 ms gap exposes it; kept RED "
+        "(t28-inv-E.md #2)",
+        r"NotAchievedException\('parameter COMPASS_OFS_X want=# got=#'\)"),
+    "test.Plane.ExtPosRecordedOriginGPSConfigured": (
+        "FORK-DEFECT",
+        "AHRS takes ExtPos as origin at 3.24 s (AP_AHRS.cpp:1662-1681), so the recorded origin never loads "
+        "(RT-187; t28-inv-F.md #2)",
+        r"NotAchievedException\('recorded origin never loaded with GPS configured but hardware absent \(##\)'\)"),
+    "test.Plane.DO_CHANGE_ALTITUDE": (
+        "TEST-DEFECT",
+        "the test serves no terrain, so terrain height reads 0; fixed upstream in be40f5985f (t28-inv-B.md #3)",
+        r"AutoTestTimeoutException\('Failed to attain Altitude want #, reached #'\)"),
+    "test.Plane.WindMessageSpeed": (
+        "TEST-DEFECT",
+        "expects the full SIM_WIND_SPD, but SITL's square-law profile scales wind by sqrt(h/60) at 40 m (t28-inv-E.md #3)",
+        r"NotAchievedException\('Did not get expected field values'\)"),
+    "test.Plane.FRSkyPassThroughSensorIDs": (
+        "TEST-DEFECT",
+        "no terrain handler (upstream c3a03439be), and its 0x500B decoder uses XOR (10 ^ e) (t28-inv-E.md #4)",
+        r"AutoTestTimeoutException\('Failed to get frsky passthrough data'\)"),
     "test.Plane.ExtPosIntermittentData": (
         "TEST-DEFECT",
-        "'drift' is distance flown in 2.2 s at 16 m/s (35 m); EKF-vs-truth error stayed 5-7 m"),
+        "'drift' is distance flown at 16 m/s (35 m in 2 s); EKF-vs-truth error stayed 0.4-2.3 m (t28-inv-F.md #1)",
+        r"NotAchievedException\('Drift #m in #s dropout # cycles cycle #'\)"),
     "test.Plane.ExtPosTimeoutNoLyingSnap": (
         "TEST-DEFECT",
-        "no reset toward the lie (largest step 6 m); latitude-only check vs a fixed point while circling"),
+        "no reset toward the lie (largest step 1 m); latitude-only check vs a fixed point while circling "
+        "(t28-inv-F.md #3)",
+        r"NotAchievedException\('EKF snapped toward offset ExtPos stream \(dist_from_lie=#m\) - "
+        r"EXTPOS_RSTM bound not enforced'\)"),
+    "test.QuadPlane.QAssist": (
+        "TEST-DEFECT",
+        "the angle-assist step passes at stock only via an incidental speed assist that host latency sets "
+        "(t28-inv-D.md #6)",
+        r"NotAchievedException\('Channel value condition not met'\)"),
+    "test.Plane.DeadreckoningNoAirSpeed": (
+        "STOCK-ALSO-FAILS",
+        "stock EKF3 wind-as-truth P defect sets bad_airspeed, then a one-step DCM selection; fixed upstream c67963979e "
+        "(Plane-4.7.3) (t28-inv-G.md)",
+        r"NotAchievedException\('GLOBAL_POSITION_INT diverged from simstate by #m \(max=#m'\)"),
 }
 
 # (class, label, regex searched in the RED's log)
@@ -161,6 +294,16 @@ def _log(run, test):
         return ""
 
 
+def _known(test, sig):
+    '''(class, why) of test's KNOWN entry when sig, normalized, fully matches
+    its pattern; None otherwise, and for a log with no failure message.'''
+    entry = KNOWN.get(test)
+    if entry is None or sig in (NO_MESSAGE, NO_LOG):
+        return None
+    cls, why, pattern = entry
+    return (cls, why) if re.fullmatch(pattern, normalize(sig)) else None
+
+
 def _rule(text, cls):
     '''The label of the first rule of class cls whose regex matches text.'''
     return next((label for c, label, rx in RULES if c == cls and re.search(rx, text, re.M)), None)
@@ -210,6 +353,9 @@ def _class(test, state, log, sig, repeat, no_repeat, ctrl, stock, in_universe):
         return "INFRA", f"a replica defect: {defect}"
     if test in INTENTIONAL:
         return "INTENTIONAL", "standing intentional failure (RT-109)"
+    known = _known(test, sig)
+    if known:
+        return known
     no_credit = NO_CREDIT.get(proof.family_name(test))
     if no_credit:
         return "UNEXPLAINED", f"no comparison credit: {no_credit}"
@@ -222,8 +368,6 @@ def _class(test, state, log, sig, repeat, no_repeat, ctrl, stock, in_universe):
     results = [s for s, _ in ctrl if s in RESULTS]
     if len(results) < 2:
         return "UNEXPLAINED", f"{len(results)} control results (control {states}; only SUCCESS and FAILURE count)"
-    if test in KNOWN:
-        return KNOWN[test]
     label = _rule(log, "FORK-DEFECT")
     if label:
         return "FORK-DEFECT", label
