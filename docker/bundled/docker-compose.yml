@@ -19,6 +19,13 @@ services:
     restart: always
     cap_add:
       - SYS_ADMIN            # overlay mounts and namespaces for per-test worktrees
+    # The fork's lockstep SITL launcher pins SITL's resource limits
+    # (Tools/autotest/lockstep/hermetic.py) and refuses to start SITL when the
+    # hard limits it inherits cannot give them. RLIMIT_NPROC must be unlimited;
+    # Unraid caps it at 512911, which turned every lockstep test into an
+    # infrastructure ERROR.
+    ulimits:
+      nproc: -1
     ports:
       - "8000:8000"
     environment:
