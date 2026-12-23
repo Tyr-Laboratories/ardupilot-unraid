@@ -21,7 +21,9 @@ import compare
 import gate
 import proof
 import replica
-from tests.test_compare import ID, make_run
+from tests import gitenv
+from tests.gitenv import GIT_ENV
+from tests.test_compare import ID, IMG, make_run
 
 SAMPLE = ["test.Plane.GetCapabilities", "test.Plane.ThrottleFailsafe", "test.Plane.FRSkyD",
           "test.Plane.FRSkyPassThroughStatustext", "test.Plane.LTM", "test.Plane.MSP_DJI", "test.Plane.HIGH_LATENCY2",
@@ -30,14 +32,14 @@ SAMPLE = ["test.Plane.GetCapabilities", "test.Plane.ThrottleFailsafe", "test.Pla
           "test.Plane.Parameters", "test.Plane.CPUFailsafe", "test.Plane.RunMissionScript", "test.Plane.ExtWindNaNFuzz",
           "test.Plane.DeterministicLuaOrder", "test.QuadPlane.VTOLQuicktune", "test.QuadPlane.Ship",
           "test.QuadPlane.ShipLanding"]
+# the verdict each sample test is pinned to: today's 22 SUCCESS, and TakeoffTakeoff3 FAILURE (a fork behaviour)
+PINNED = dict.fromkeys(SAMPLE, "SUCCESS") | {"test.Plane.TakeoffTakeoff3": "FAILURE"}
 SHA = "51a967c59be0c79f84ffec4d3e5bd2ba8641116a"
 A, B = "test.Plane.A", "test.Plane.B"
 DET_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOCAL_API, HOSTILE_API = "http://127.0.0.1:8000/autotest/api/", "http://127.0.0.1:8001/autotest/api/"
 IDENTITY = ("sha256:" + "d" * 64, "b" * 64)
 OMIT = object()      # a run.json key the fake run leaves out
-# the scratch repo's git runs without the developer's global or system config (gpg signing, hooks)
-GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
 
 
 def read(path):
@@ -56,36 +58,126 @@ class GateTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = tmp.name
 
+    def sample_file(self, text):
+        path = os.path.join(self.tmp, "sample.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return path
+
     def test_sample(self):
-        self.assertEqual(gate.load_sample(os.path.join(DET_DIR, "gate-sample.txt")), SAMPLE)
+        self.assertEqual(gate.load_sample(os.path.join(DET_DIR, "gate-sample.txt")), (SAMPLE, PINNED))
         self.assertEqual(len(set(SAMPLE)), 23)
-        for text in (f"{A}\n{A}\n", "Plane.A\n", "\n"):
-            path = os.path.join(self.tmp, "bad.txt")
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(text)
-            with self.assertRaises(ValueError, msg=text):
-                gate.load_sample(path)
+        self.assertEqual(list(PINNED.values()).count("FAILURE"), 1)
+        # the names in file order, each with its pinned verdict; blank lines are ignored
+        self.assertEqual(gate.load_sample(self.sample_file(f"{B}\tFAILURE\n\n{A}\tSUCCESS\n")),
+                         ([B, A], {A: "SUCCESS", B: "FAILURE"}))
+
+    def test_sample_refusals(self):
+        # I2: a sample is refused for an empty file, a name that is not a full test, a repeated name (whatever its
+        # verdicts), and a line with no verdict or one that is not SUCCESS or FAILURE: each names its line's problem
+        cases = [
+            ("empty file", "", "no tests"),
+            ("blank lines only", "\n\n", "no tests"),
+            ("not a full test name", "Plane.A\tSUCCESS\n", "Plane.A"),
+            ("repeated name", f"{A}\tSUCCESS\n{A}\tSUCCESS\n", f"{A} is repeated"),
+            ("repeated name, other verdict", f"{A}\tSUCCESS\n{A}\tFAILURE\n", f"{A} is repeated"),
+            ("no verdict", f"{A}\n", f"{A} has no verdict"),
+            ("a tab and no verdict", f"{A}\t\n", f"{A} has no verdict"),
+            ("the old format, names only", f"{A}\n{B}\n", f"{A} has no verdict"),
+            ("verdict after spaces", f"{A} SUCCESS\n", A),
+            ("unknown verdict", f"{A}\tPASS\n", "'PASS'"),
+            ("verdict in lower case", f"{A}\tsuccess\n", "'success'"),
+            ("an ERROR verdict", f"{A}\tERROR\n", "'ERROR'"),
+            ("a third column", f"{A}\tSUCCESS\textra\n", "'SUCCESS\\textra'"),
+        ]
+        for name, text, expected in cases:
+            with self.subTest(name), self.assertRaises(ValueError) as caught:
+                gate.load_sample(self.sample_file(text))
+            self.assertIn(expected, str(caught.exception))
+        # one good line does not rescue a bad one
+        with self.assertRaises(ValueError):
+            gate.load_sample(self.sample_file(f"{A}\tSUCCESS\n{B}\n"))
 
     def test_decision(self):
         good = rows(A="SUCCESS", B="FAILURE")
+        pinned = {A: "SUCCESS", B: "FAILURE"}
         exits, loads = {"saturated": 0, "hostile": 0}, {"saturated": [], "hostile": []}
-        self.assertEqual(gate.gate_decision(0, good, good, [], exits, loads), (True, []))
-        self.assertEqual(gate.gate_decision(1, good, good, [], exits, loads), (False, ["verdicts or BINs differ"]))
-        self.assertEqual(gate.gate_decision(2, good, good, [], exits, loads), (False, ["cannot compare: identity mismatch"]))
-        self.assertEqual(gate.gate_decision(0, rows(A="ERROR", B="FAILURE"), good, [], exits, loads),
+        self.assertEqual(gate.gate_decision(0, good, good, [], exits, loads, pinned), (True, []))
+        self.assertEqual(gate.gate_decision(1, good, good, [], exits, loads, pinned), (False, ["verdicts or BINs differ"]))
+        # M3: the reason compare gave, never a guess; with none recorded, the reason says so
+        self.assertEqual(gate.gate_decision(2, good, good, [], exits, loads, pinned, "NOBIN test.Plane.A: no BIN"),
+                         (False, ["cannot compare: NOBIN test.Plane.A: no BIN"]))
+        self.assertEqual(gate.gate_decision(2, good, good, [], exits, loads, pinned),
+                         (False, ["cannot compare: no reason recorded"]))
+        self.assertEqual(gate.gate_decision(0, rows(A="ERROR", B="FAILURE"), good, [], exits, loads, pinned),
                          (False, ["ERROR in saturated: test.Plane.A"]))
-        self.assertEqual(gate.gate_decision(0, good, rows(A="LOST", B="FAILURE"), [], exits, loads),
+        self.assertEqual(gate.gate_decision(0, good, rows(A="LOST", B="FAILURE"), [], exits, loads, pinned),
                          (False, ["LOST in hostile: test.Plane.A"]))
-        self.assertEqual(gate.gate_decision(0, good, good, ["['Tools/autotest/autotest.py']"], exits, loads),
+        self.assertEqual(gate.gate_decision(0, good, good, ["['Tools/autotest/autotest.py']"], exits, loads, pinned),
                          (False, ["hostile plant violation: ['Tools/autotest/autotest.py']"]))
-        self.assertEqual(gate.gate_decision(0, good, good, [], dict(exits, hostile=1), dict(loads, saturated=["x"])),
+        self.assertEqual(gate.gate_decision(0, good, good, [], dict(exits, hostile=1), dict(loads, saturated=["x"]), pinned),
                          (False, ["the hostile run exited 1", "load problem in saturated: x"]))
         # G1: the runs' exits and load problems are required, for each profile: a caller cannot skip those checks
         with self.assertRaises(TypeError):
             gate.gate_decision(0, good, good, [])
         for name, args in (("exits", ({"saturated": 0}, loads)), ("load problems", (exits, {"hostile": []}))):
             with self.subTest(name), self.assertRaises(KeyError):
-                gate.gate_decision(0, good, good, [], *args)
+                gate.gate_decision(0, good, good, [], *args, pinned)
+
+    def test_decision_needs_exactly_the_sample(self):
+        # M5: each profile's rows are exactly the sample's tests: one that is missing, or one that is not in the
+        # sample, fails the gate by name, in either profile, even though every row there is as pinned
+        pinned = {A: "SUCCESS", B: "FAILURE"}
+        exits, loads = {"saturated": 0, "hostile": 0}, {"saturated": [], "hostile": []}
+        both = rows(A="SUCCESS", B="FAILURE")
+        extra = rows(A="SUCCESS", B="FAILURE", C="SUCCESS", D="FAILURE")
+
+        def decide(sat, hostile):
+            return gate.gate_decision(0, sat, hostile, [], exits, loads, pinned)
+
+        self.assertEqual(decide(both, both), (True, []))
+        self.assertEqual(decide(rows(B="FAILURE"), both), (False, ["test missing from the saturated run: test.Plane.A"]))
+        self.assertEqual(decide(both, rows(A="SUCCESS")), (False, ["test missing from the hostile run: test.Plane.B"]))
+        self.assertEqual(decide(extra, both), (False, ["test not in the sample in the saturated run: test.Plane.C",
+                                                       "test not in the sample in the saturated run: test.Plane.D"]))
+        self.assertEqual(decide(both, rows(A="SUCCESS", B="FAILURE", Z="ERROR")),
+                         (False, ["ERROR in hostile: test.Plane.Z",
+                                  "test not in the sample in the hostile run: test.Plane.Z"]))
+        self.assertEqual(decide({}, {}), (False, ["test missing from the saturated run: test.Plane.A",
+                                                  "test missing from the saturated run: test.Plane.B",
+                                                  "test missing from the hostile run: test.Plane.A",
+                                                  "test missing from the hostile run: test.Plane.B"]))
+
+    def test_decision_pins_verdicts(self):
+        # I2: the sample pins each test's verdict, and a run whose verdict differs fails the gate even when both
+        # profiles agree (compare says SAME): the paths the sample covers did not run as pinned. A pinned FAILURE
+        # is a pass when both profiles fail it; a pinned SUCCESS that fails, or a pinned FAILURE that passes, is not
+        pinned = {A: "SUCCESS", B: "FAILURE"}
+        exits, loads = {"saturated": 0, "hostile": 0}, {"saturated": [], "hostile": []}
+
+        def decide(sat, hostile, expected=pinned):
+            return gate.gate_decision(0, sat, hostile, [], exits, loads, expected)
+
+        self.assertEqual(decide(rows(A="SUCCESS", B="FAILURE"), rows(A="SUCCESS", B="FAILURE")), (True, []))
+        self.assertEqual(decide(rows(A="FAILURE", B="FAILURE"), rows(A="FAILURE", B="FAILURE")),
+                         (False, ["pinned verdict broken in saturated: test.Plane.A expected SUCCESS, got FAILURE",
+                                  "pinned verdict broken in hostile: test.Plane.A expected SUCCESS, got FAILURE"]))
+        self.assertEqual(decide(rows(A="SUCCESS", B="SUCCESS"), rows(A="SUCCESS", B="SUCCESS")),
+                         (False, ["pinned verdict broken in saturated: test.Plane.B expected FAILURE, got SUCCESS",
+                                  "pinned verdict broken in hostile: test.Plane.B expected FAILURE, got SUCCESS"]))
+        # one profile only
+        self.assertEqual(decide(rows(A="SUCCESS", B="FAILURE"), rows(A="FAILURE", B="FAILURE")),
+                         (False, ["pinned verdict broken in hostile: test.Plane.A expected SUCCESS, got FAILURE"]))
+        # the pin decides, not a mix: flipping the pin makes the same rows fail
+        self.assertEqual(decide(rows(A="SUCCESS", B="FAILURE"), rows(A="SUCCESS", B="FAILURE"), {A: "FAILURE", B: "FAILURE"}),
+                         (False, ["pinned verdict broken in saturated: test.Plane.A expected FAILURE, got SUCCESS",
+                                  "pinned verdict broken in hostile: test.Plane.A expected FAILURE, got SUCCESS"]))
+        # an ERROR or LOST row is reported once, as that, not also as a broken pin
+        self.assertEqual(decide(rows(A="LOST", B="FAILURE"), rows(A="SUCCESS", B="FAILURE")),
+                         (False, ["LOST in saturated: test.Plane.A"]))
+        # the pins are required, like the exits and load problems
+        with self.assertRaises(TypeError):
+            gate.gate_decision(0, rows(A="SUCCESS"), rows(A="SUCCESS"), [], exits, loads)
 
     def test_run_and_deliver(self):
         # J7, J8: a run that exits 0 or 1 is delivered as it lands; exit 2 made no rows
@@ -136,6 +228,9 @@ class GateMainTest(unittest.TestCase):
         self.identities = {"ap-build-local": IDENTITY, "ap-build-hostile": IDENTITY}
         self.events, self.violations, self.run_rc, self.hostile_bin = [], [], {}, b"x"
         self.load_problems, self.raises, self.plant_cannot_fire = {}, {}, False
+        self.verdicts = {}      # test -> state, where a fake run differs from PINNED, in both profiles
+        self.images, self.no_bins, self.empty = {}, False, False    # a fake run's image per profile; no BINs; no rows
+        self.dropped, self.extra = {}, {}       # profile -> sample tests its fake run leaves out, tests it adds
         self.out, self.desk = tempfile.mkdtemp(dir=self.tmp), os.path.join(self.tmp, "desk")
 
     def wait_ready(self, api, timeout=120):
@@ -160,8 +255,10 @@ class GateMainTest(unittest.TestCase):
             raise self.raises[profile]
         rc = self.run_rc.get(profile, 0)
         if rc < 2:
-            bin_data = self.hostile_bin if profile == "hostile" else b"x"
-            make_run(out, {t: ("SUCCESS", {"00000001.BIN": bin_data}, ID + "\n") for t in tests})
+            bins = {} if self.no_bins else {"00000001.BIN": self.hostile_bin if profile == "hostile" else b"x"}
+            ran = [t for t in tests if t not in self.dropped.get(profile, ())] + self.extra.get(profile, [])
+            make_run(out, {t: (self.verdicts.get(t, PINNED.get(t, "SUCCESS")), bins, ID + "\n")
+                           for t in ([] if self.empty else ran)}, image_id=self.images.get(profile, IMG))
             meta = json.loads(read(os.path.join(out, "run.json")))
             meta["finished_utc"] = "2026-12-16T00:00:00Z"
             if self.load_problems.get(profile, []) is not OMIT:
@@ -176,10 +273,10 @@ class GateMainTest(unittest.TestCase):
         self.events.append(("desktop", out, dest, lane))
         return len(SAMPLE), 0
 
-    def gate(self):
+    def gate(self, *extra):
         out, err = io.StringIO(), io.StringIO()
         argv = ["--commit", SHA, "--ref", "fcpm/x", "--out", self.out,
-                "--desk", os.path.join(self.desk, "gate-{profile}"), "--lane", "gate, {profile}"]
+                "--desk", os.path.join(self.desk, "gate-{profile}"), "--lane", "gate, {profile}", *extra]
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = gate.main(argv)
         return rc, out.getvalue(), err.getvalue()
@@ -189,7 +286,7 @@ class GateMainTest(unittest.TestCase):
 
     def test_pass(self):
         rc, out, _ = self.gate()
-        self.assertEqual((rc, out.splitlines()[-1]), (0, "GATE: PASS"))
+        self.assertEqual((rc, out.splitlines()[-1]), (0, "GATE: PASS (verdicts pinned: 22 SUCCESS, 1 FAILURE)"))
         self.assertEqual(out.count("GATE:"), 1)
         sat, hos = os.path.join(self.out, "saturated"), os.path.join(self.out, "hostile")
         self.assertEqual(self.events, [
@@ -211,11 +308,110 @@ class GateMainTest(unittest.TestCase):
         self.hostile_bin = b"y"
         rc, out, _ = self.gate()
         self.assertEqual((rc, out.splitlines()[-1]), (1, "GATE: FAIL: verdicts or BINs differ"))
-        # Task 31 ruling: a comparison that raises is "cannot compare"
+        # Task 31 ruling: a comparison that raises is "cannot compare", with its own reason (M3)
         self.reset()
         with mock.patch.object(compare, "compare_runs", side_effect=ValueError("boom")):
             rc, out, _ = self.gate()
-        self.assertEqual((rc, out.splitlines()[-1]), (1, "GATE: FAIL: cannot compare: identity mismatch"))
+        self.assertEqual((rc, out.splitlines()[-1]), (1, "GATE: FAIL: cannot compare: boom"))
+
+    def test_rows_are_the_sample(self):
+        # M5: whatever the profiles' runs hold, the gate checks that each holds exactly the sample's tests, and names
+        # the one that is missing or extra: two identical runs without a test compare 22/22 SAME, and would pass
+        # without it
+        gone = "test.Plane.MAVFTP"
+        self.dropped = {"saturated": {gone}, "hostile": {gone}}
+        rc, out, _ = self.gate()
+        self.assertEqual((rc, out.splitlines()[-1]),
+                         (1, f"GATE: FAIL: test missing from the saturated run: {gone}; "
+                             f"test missing from the hostile run: {gone}"))
+        self.assertTrue(read(os.path.join(self.out, "compare.txt")).endswith("SUMMARY tests=22 same=22 different=0\n"))
+        self.reset()
+        self.extra = {"saturated": ["test.Plane.Extra"], "hostile": ["test.Plane.Extra"]}
+        rc, out, _ = self.gate()
+        self.assertEqual((rc, out.splitlines()[-1]),
+                         (1, "GATE: FAIL: test not in the sample in the saturated run: test.Plane.Extra; "
+                             "test not in the sample in the hostile run: test.Plane.Extra"))
+        self.assertTrue(read(os.path.join(self.out, "compare.txt")).endswith("SUMMARY tests=24 same=24 different=0\n"))
+        # one profile only: compare reports it too, and the gate still names the test
+        self.reset()
+        self.dropped = {"hostile": {gone}}
+        rc, out, _ = self.gate()
+        self.assertEqual((rc, out.splitlines()[-1]),
+                         (1, f"GATE: FAIL: verdicts or BINs differ; test missing from the hostile run: {gone}"))
+
+    def test_cannot_compare_reasons(self):
+        # M3: each way compare.py exits 2 reports its own reason on the FAIL line, from compare's rows or its error,
+        # not always "identity mismatch": the runs' image, a test with no BIN in either run, runs with no tests
+        def last(rc_expected=1):
+            rc, out, _ = self.gate()
+            self.assertEqual(rc, rc_expected)
+            return out.splitlines()[-1]
+
+        self.images = {"hostile": "sha256:" + "e" * 64}
+        line = last()
+        self.assertTrue(line.startswith("GATE: FAIL: cannot compare: IDENTITY image_id " + IMG + " != sha256:" + "e" * 64),
+                        line)
+        self.assertNotIn("identity mismatch", line)
+        self.reset()
+        self.no_bins = True
+        self.assertEqual(last(), "GATE: FAIL: cannot compare: NOBIN test.Plane.CPUFailsafe: no BIN in either run "
+                                 "(and 22 more rows like it; see compare.txt)")
+        self.reset()
+        self.empty = True
+        line = last()
+        self.assertTrue(line.startswith("GATE: FAIL: cannot compare: nothing to compare: no tests in "), line)
+        self.assertNotIn("identity mismatch", line)
+        # a run that cannot be read is no identity mismatch either
+        self.reset()
+        with mock.patch.object(compare, "compare_runs", side_effect=FileNotFoundError("run.json")):
+            self.assertEqual(last(), "GATE: FAIL: cannot compare: run.json")
+        # the report keeps the rows: compare.txt names every test that had no BIN
+        self.reset()
+        self.no_bins = True
+        last()
+        report = read(os.path.join(self.out, "compare.txt"))
+        self.assertEqual(report.count("\tNOBIN\t"), 23)
+
+    def test_pinned_verdicts(self):
+        # I2: both profiles agree (compare says SAME, 23/23), but a test's verdict is not the one the sample pins:
+        # the gate fails, naming the test, the profile and both verdicts, and still delivers both runs
+        cases = [
+            ("a pinned SUCCESS fails", {"test.Plane.MAVFTP": "FAILURE"},
+             ["pinned verdict broken in saturated: test.Plane.MAVFTP expected SUCCESS, got FAILURE",
+              "pinned verdict broken in hostile: test.Plane.MAVFTP expected SUCCESS, got FAILURE"]),
+            ("a pinned FAILURE passes", {"test.Plane.TakeoffTakeoff3": "SUCCESS"},
+             ["pinned verdict broken in saturated: test.Plane.TakeoffTakeoff3 expected FAILURE, got SUCCESS",
+              "pinned verdict broken in hostile: test.Plane.TakeoffTakeoff3 expected FAILURE, got SUCCESS"]),
+        ]
+        for name, verdicts, reasons in cases:
+            with self.subTest(name):
+                self.reset()
+                self.verdicts = verdicts
+                rc, out, _ = self.gate()
+                self.assertEqual((rc, out.splitlines()[-1]), (1, "GATE: FAIL: " + "; ".join(reasons)))
+                self.assertTrue(read(os.path.join(self.out, "compare.txt")).endswith("SUMMARY tests=23 same=23 different=0\n"))
+                self.assertEqual(self.kinds().count("desktop"), 2)
+        # --sample's file pins its own verdicts: the same runs pass when they match them and fail when they do not
+        path = os.path.join(self.tmp, "sample.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("test.Plane.GetCapabilities\tFAILURE\ntest.Plane.LTM\tSUCCESS\n")
+        self.reset()
+        self.verdicts = {"test.Plane.GetCapabilities": "FAILURE"}
+        rc, out, _ = self.gate("--sample", path)
+        self.assertEqual((rc, out.splitlines()[-1]), (0, "GATE: PASS (verdicts pinned: 1 SUCCESS, 1 FAILURE)"))
+        self.assertEqual(self.events[5][5], ["test.Plane.GetCapabilities", "test.Plane.LTM"])
+        self.reset()
+        rc, out, _ = self.gate("--sample", path)
+        self.assertEqual(rc, 1)
+        self.assertEqual(out.splitlines()[-1].count("pinned verdict broken"), 2)
+        self.assertIn("test.Plane.GetCapabilities expected FAILURE, got SUCCESS", out.splitlines()[-1])
+        # a sample without verdicts is refused before anything runs
+        self.reset()
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("test.Plane.GetCapabilities\n")
+        rc, out, err = self.gate("--sample", path)
+        self.assertEqual((rc, "GATE:" in out, "run" in self.kinds()), (2, False, False))
+        self.assertIn("test.Plane.GetCapabilities has no verdict", err)
 
     def test_cannot_run(self):
         # exit 2 and no GATE line: the hostile replica down, on another image or manifest (H40), a sample test missing
@@ -356,15 +552,7 @@ class TestsCommandTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = tmp.name
         self.repo = os.path.join(self.tmp, "repo")
-        os.makedirs(os.path.join(self.repo, "Tools", "autotest"))
-        with open(os.path.join(self.repo, "Tools", "autotest", "autotest.py"), "w", encoding="utf-8") as f:
-            f.write("# stub\n")
-        git = ["git", "-C", self.repo, "-c", "user.name=test", "-c", "user.email=test@example.invalid"]
-        env = {**os.environ, **GIT_ENV}
-        for args in (["init", "-q"], ["add", "Tools"], ["commit", "-q", "-m", "stub"]):
-            subprocess.run(git + args, check=True, env=env)
-        self.sha = subprocess.run(git + ["rev-parse", "HEAD"], check=True, stdout=subprocess.PIPE, text=True,
-                                  env=env).stdout.strip()
+        self.sha = gitenv.make_tools_repo(self.repo)
         patcher = mock.patch.dict(os.environ, {"DETFIX_WORKTREE": self.repo, **GIT_ENV})
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -381,6 +569,51 @@ class TestsCommandTest(unittest.TestCase):
     def list_into(self, commit, out):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             return proof.main(["tests", "--commit", commit, "--out", out])
+
+    def test_inherited_git_environment_never_reaches_a_repository(self):
+        # Item 11: a test run from a git hook or `git rebase -x` inherits GIT_DIR and the rest of git's local
+        # environment, and an unscrubbed `git init` in its scratch directory re-initialised the caller's repository
+        # (it set core.bare on the real one). With GIT_DIR, GIT_WORK_TREE and friends naming a decoy repository, the
+        # scratch repository's setup and proof.py tests's git archive still act on the scratch repository, and
+        # every byte of the decoy's .git (config, HEAD, refs, index, objects) is as it was
+        decoy = os.path.join(self.tmp, "decoy")
+        os.makedirs(decoy)
+        with open(os.path.join(decoy, "decoy.txt"), "w", encoding="utf-8") as f:
+            f.write("decoy\n")
+        gitenv.git(decoy, "init", "-q")
+        gitenv.git(decoy, "add", "decoy.txt")
+        gitenv.git(decoy, "commit", "-q", "-m", "decoy")
+        before, decoy_head = self.snapshot(os.path.join(decoy, ".git")), gitenv.git(decoy, "rev-parse", "HEAD")
+        self.assertTrue({"config", "HEAD", "index"} <= set(before) and any(n.startswith("refs") for n in before))
+        inherited = {"GIT_DIR": os.path.join(decoy, ".git"), "GIT_WORK_TREE": decoy,
+                     "GIT_INDEX_FILE": os.path.join(decoy, ".git", "index"),
+                     "GIT_OBJECT_DIRECTORY": os.path.join(decoy, ".git", "objects"),
+                     "GIT_COMMON_DIR": os.path.join(decoy, ".git"), "GIT_PREFIX": "sub/"}
+        scratch = os.path.join(self.tmp, "scratch")
+        with mock.patch.dict(os.environ, {**inherited, "DETFIX_WORKTREE": scratch}):
+            sha = gitenv.make_tools_repo(scratch)
+            del self.calls[:]
+            self.assertEqual(self.list_into(sha, os.path.join(self.tmp, "scratch-tests.txt")), 0)
+        # the scratch repository got its commit, and proof.py archived that commit's Tools/ from it
+        self.assertEqual(gitenv.git(scratch, "log", "--format=%s"), "stub")
+        self.assertEqual(gitenv.git(scratch, "rev-parse", "HEAD"), sha)
+        self.assertEqual(gitenv.git(scratch, "ls-tree", "-r", "--name-only", "HEAD"), "Tools/autotest/autotest.py")
+        self.assertEqual(self.calls[-1][1], ["Tools", "Tools/autotest", "Tools/autotest/autotest.py"])
+        # the decoy is byte for byte what it was, with the same HEAD, and no Tools/ in its work tree or index
+        self.assertEqual(self.snapshot(os.path.join(decoy, ".git")), before)
+        self.assertEqual(gitenv.git(decoy, "rev-parse", "HEAD"), decoy_head)
+        self.assertEqual(sorted(os.listdir(decoy)), [".git", "decoy.txt"])
+
+    @staticmethod
+    def snapshot(git_dir):
+        '''{path below git_dir: bytes} of every file in it.'''
+        files = {}
+        for root, _, names in os.walk(git_dir):
+            for name in names:
+                path = os.path.join(root, name)
+                with open(path, "rb") as f:
+                    files[os.path.relpath(path, git_dir)] = f.read()
+        return files
 
     def test_tests(self):
         out = os.path.join(self.tmp, "tests.txt")

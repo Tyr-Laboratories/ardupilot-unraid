@@ -9,7 +9,8 @@ compare.py [--subset] RUN_A RUN_B
   "SUMMARY tests=<rows> same=<SAME rows> different=<other rows>". --subset
   compares only RUN_B's tests.
 
-First the runs. A directory compared with itself (the same realpath) is
+First the runs. A directory compared with itself (the same directory, under
+any spelling: a link, another case on a case-insensitive filesystem) is
 refused. Their run.json "image_id" and "manifest_sha256" must both be present
 and equal (H40); otherwise the only row is "*\\tIDENTITY\\t<key> <A> != <B>",
 one part per failing key, joined by "; " (absent, null or empty: none).
@@ -262,7 +263,11 @@ def compare_runs(run_a: str, run_b: str, subset: bool = False) -> CompareResult:
     '''Compare two run directories; subset compares only run B's tests.
     Raises ValueError if they are the same directory or there is no test to
     compare: neither comparison may ever pass (RT-161/162).'''
-    if os.path.realpath(run_a) == os.path.realpath(run_b):
+    try:
+        same = os.path.samefile(run_a, run_b)    # realpath does not fold case on APFS
+    except OSError:     # a run that cannot be read: its identity read refuses it below
+        same = os.path.realpath(run_a) == os.path.realpath(run_b)
+    if same:
         raise ValueError(f"cannot compare a run directory with itself: {os.path.realpath(run_a)}")
     problems = [f"{key} {a or 'none'} != {b or 'none'}"
                 for key, a, b in zip(RUN_KEYS, _run_identity(run_a), _run_identity(run_b))

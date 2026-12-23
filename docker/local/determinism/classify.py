@@ -14,7 +14,9 @@ classify.py run --det DIR [--det-rerun DIR] --control DIR DIR --stock DIR [DIR .
     stock universe is empty or holds a name that is not a full Plane or
     QuadPlane test, a directory is given twice, a control run is not at
     CTRL (the free-running base, I5) or a stock run not at STOCK, a control
-    or stock run is on another image than --det's, or a usage error.
+    or stock run is on another image than --det's, --det-rerun is at another
+    commit than --det (an unreadable one is not refused: its REDs are
+    DET-UNSTABLE), or a usage error.
 classify.py signatures DIR
     Prints "test\\tstate\\tsignature" for each non-SUCCESS row of DIR.
 
@@ -86,10 +88,13 @@ INTENTIONAL = {"test.Plane.SpinRealDynamicsDemonstration"}
 # entry applies only when the RED's normalized signature fully matches its
 # pattern, which is that signature in the run it was recorded from
 # (tests/test_classify.py EVIDENCE), no looser. An entry whose control or
-# stock run passes, or could, or whose signature is only a symptom, also has
-# an anchor: a regex searched (re.M; (?s) to span lines in order) in the RED's
-# log for the root cause's own text, found in its evidence log and in no
-# passing run of the test (tests/test_classify.py PASSING_RUNS).
+# stock run could pass by host timing also has an anchor, and needs it most
+# when its signature is only a symptom shared by several waits of the same
+# test: a regex searched (re.M; (?s) to span lines in order) in the RED's log
+# for the root cause's own text, found in its evidence log and in no passing
+# run of the test (tests/test_classify.py PASSING_RUNS). The other entries have
+# none: their control runs failed in all 5 recorded runs, so KNOWN hides no
+# LAYER-DEFECT there.
 KNOWN = {
     "test.Plane.MainFlight": (
         "FORK-BEHAVIOR",
@@ -230,7 +235,13 @@ KNOWN = {
         "TEST-DEFECT",
         "the angle-assist step passes at stock only via an incidental speed assist that host latency sets "
         "(t28-evidence/t28-inv-D.md #6)",
-        r"NotAchievedException\('Channel value condition not met'\)"),
+        r"NotAchievedException\('Channel value condition not met'\)",
+        # the pitch-up angle-assist wait, the one root-caused: after the subtest's own "Trying to pitch down hard"
+        # line, with no other qassist wait, Angle assist or Transition between it and the FAILED line. The roll and
+        # pitch-down waits print the same wait line, and stock passes them through a real Angle assist
+        r'Trying to pitch down hard\n(?:(?![^\n]*Waiting for qassist)[^\n]*\n)*?'
+        r'[^\n]*Waiting for qassist \(angle\) to kick in\n'
+        r'(?:(?![^\n]*(?:Transition started|Angle assist|Waiting for qassist))[^\n]*\n)*[^\n]*FAILED: "QAssist'),
     "test.Plane.DeadreckoningNoAirSpeed": (
         "STOCK-ALSO-FAILS",
         "stock EKF3 wind-as-truth P defect sets bad_airspeed, then a one-step DCM selection; fixed upstream c67963979e "
@@ -444,7 +455,8 @@ def _check_inputs(det, det_rerun, control, stock, stock_universe):
     '''ValueError unless the inputs can be classified (A2 Important 2, minor 2):
     a stock universe of full Plane and QuadPlane test names, no directory given
     twice, every control run at CTRL and every stock run at STOCK, all on the
-    det run's image.'''
+    det run's image, and a rerun at the det run's own commit (M2: compare's
+    identity cannot see a harness-only difference).'''
     bad = sorted(name for name in stock_universe if not proof.FULL_TEST.fullmatch(name))
     if not stock_universe or bad:
         raise ValueError(f"the stock universe needs full Plane or QuadPlane test names: "
@@ -454,9 +466,18 @@ def _check_inputs(det, det_rerun, control, stock, stock_universe):
         for b in dirs[n + 1:]:
             if _same_dir(a, b):
                 raise ValueError(f"the same directory is given twice: {a} and {b}")
-    image = _run_meta(det).get("image_id")
+    det_meta = _run_meta(det)
+    image = det_meta.get("image_id")
     if not image:
         raise ValueError(f"{det}/run.json has no image_id")
+    if det_rerun is not None:
+        try:
+            rerun_commit = _run_meta(det_rerun).get("commit")
+        except (OSError, ValueError):     # an unreadable rerun is DET-UNSTABLE for every RED (_repeats), not a refusal
+            rerun_commit = det_meta.get("commit")
+        if rerun_commit != det_meta.get("commit"):
+            raise ValueError(f"the rerun {det_rerun} is at {rerun_commit}, not {det}'s {det_meta.get('commit')}: "
+                             f"a rerun must be at the det run's commit")
     for runs, commit, what in ((control, CTRL, "control"), (stock, STOCK, "stock")):
         for run in runs:
             meta = _run_meta(run)

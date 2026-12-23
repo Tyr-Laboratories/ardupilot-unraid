@@ -13,12 +13,14 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import threading
 import unittest
 from unittest import mock
 
 import replica
+from tests import gitenv
 
 A, B = "test.Plane.A", "test.Plane.B"
 SHA = "a" * 40
@@ -258,6 +260,47 @@ class ReplicaTest(unittest.TestCase):
         os.makedirs(os.path.join(runs, "chk-aaaaaaaaaa-9"))   # a local directory the service does not list
         self.main(*check)
         self.assertEqual(self.api.posts()[-1][1]["batch_id"], "chk-aaaaaaaaaa-10")
+        # I3 (RT-191): with no DETFIX_DESK, check delivers into the repo folder's deliveries, never the Desktop
+        self.assertEqual(replica.DEFAULT_DESK, "/Users/jforbes/Documents/Development.nosync/ardupilot-starnav-extpos/"
+                                               ".claude/fc-pm-artifacts/determinism-fix/deliveries")
+        self.assertNotIn("Desktop", replica.DEFAULT_DESK)
+        fallback = os.path.join(self.tmp, "default-desk")
+        with mock.patch.dict(os.environ), mock.patch.object(replica, "DEFAULT_DESK", fallback):
+            del os.environ["DETFIX_DESK"]
+            rc, out, _ = self.main(*check)
+        self.assertTrue(out.endswith(f"delivered: {fallback}/chk-aaaaaaaaaa-11\n"), out)
+        self.assertTrue(os.path.isfile(os.path.join(fallback, "chk-aaaaaaaaaa-11", "GREEN", "Plane.A.BIN")))
+        self.assertFalse(os.path.exists(os.path.join(desk, "chk-aaaaaaaaaa-11")))
+
+    def test_git_env(self):
+        # Item 11: git_env drops every variable `git rev-parse --local-env-vars` prints, which are the ones that
+        # make git use another repository, and nothing else: git's config isolation, PATH and the tools' own
+        # variables stay. The list is checked against the installed git, so a newer git's additions fail here
+        printed = subprocess.run(["git", "rev-parse", "--local-env-vars"], check=True, stdout=subprocess.PIPE,
+                                 text=True, env=gitenv.git_env()).stdout.split()
+        self.assertIn("GIT_DIR", printed)
+        self.assertLessEqual(set(printed), set(replica.LOCAL_GIT_ENV))
+        kept = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "GIT_ALLOW_PROTOCOL": "file",
+                "PATH": "/usr/bin", "HOME": "/h", "DETFIX_WORKTREE": "/w"}
+        env = {**dict.fromkeys(replica.LOCAL_GIT_ENV, "/decoy"), **kept}
+        self.assertEqual(replica.git_env(env), kept)
+        self.assertEqual(len(env), len(replica.LOCAL_GIT_ENV) + len(kept))     # the caller's dict is not changed
+        with mock.patch.dict(os.environ, {"GIT_DIR": "/decoy", "GIT_PREFIX": "x/", "GIT_CONFIG_GLOBAL": "/dev/null"}):
+            self.assertNotIn("GIT_DIR", replica.git_env())
+            self.assertNotIn("GIT_PREFIX", replica.git_env())
+            self.assertEqual(replica.git_env()["GIT_CONFIG_GLOBAL"], "/dev/null")
+
+    def test_worktree_head_ignores_inherited_git_environment(self):
+        # Item 11: `check` stamps its batch with the worktree's HEAD. With GIT_DIR naming another repository it must
+        # still be the worktree's, not the other's
+        worktree, other = os.path.join(self.tmp, "worktree"), os.path.join(self.tmp, "other")
+        sha = gitenv.make_tools_repo(worktree)
+        gitenv.make_tools_repo(other)
+        gitenv.git(other, "commit", "-q", "--allow-empty", "-m", "later")
+        self.assertNotEqual(gitenv.git(other, "rev-parse", "HEAD"), sha)
+        with mock.patch.dict(os.environ, {"DETFIX_WORKTREE": worktree, "GIT_DIR": os.path.join(other, ".git"),
+                                          "GIT_WORK_TREE": other}):
+            self.assertEqual(replica._worktree_head(), sha)
 
     def test_wait_ready(self):
         self.api.status = [{"repo_exists": False}, {"repo_exists": False}]

@@ -1480,7 +1480,7 @@ class RunTest(unittest.TestCase):
         # on the failed read (exit 1), not exit 2 through desktop's refusal
         sample = self.out("sample.txt")
         with open(sample, "w", encoding="utf-8") as f:
-            f.write(f"{A}\n{B}\n")
+            f.write(f"{A}\tSUCCESS\n{B}\tSUCCESS\n")
         self.host.results.update({A: GOOD, B: GOOD})
         real = proof.run_profile
 

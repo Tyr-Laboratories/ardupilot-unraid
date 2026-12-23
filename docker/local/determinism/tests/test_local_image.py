@@ -16,6 +16,7 @@ from unittest import mock
 
 import classify
 import proof
+import replica
 
 LOCAL = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 GITCONFIG = "/etc/ardupilot/gitconfig"
@@ -64,12 +65,12 @@ def mavlink_definitions(repo, commit, dest):
     definitions host git extracts from repo's module store into
     dest/<that commit>/message_definitions/v1.0'''
     mavlink = subprocess.run(["git", "-C", repo, "rev-parse", f"{commit}:modules/mavlink"], capture_output=True,
-                             text=True, check=True).stdout.strip()
+                             text=True, check=True, env=replica.git_env()).stdout.strip()
     tree = os.path.join(dest, mavlink)
     if not os.path.isdir(tree):
         archive = subprocess.run(["git", "--git-dir", os.path.join(repo, ".git", "modules", "modules", "mavlink"),
                                   "archive", "--format=tar", mavlink, "message_definitions/v1.0"],
-                                 capture_output=True, check=True).stdout
+                                 capture_output=True, check=True, env=replica.git_env()).stdout
         os.makedirs(tree)
         subprocess.run(["tar", "-x", "-C", tree], input=archive, check=True)
     return mavlink

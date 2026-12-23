@@ -11,7 +11,14 @@ and flake8 run goes through `devbox.sh`.
 | `DETFIX_WORKTREE` | `/Users/jforbes/Documents/Development.nosync/ardupilot-starnav-extpos/.claude/worktrees/determinism-fix` |
 | `DETFIX_BUILD_VOLUME` | `detfix-build`, for the default `DETFIX_WORKTREE` only (see devbox.sh) |
 | `DETFIX_RUNS` | `/Users/jforbes/Documents/Development.nosync/detfix-proof` |
-| `DETFIX_DESK` | `/Users/jforbes/Desktop/determinism-fix` |
+| `DETFIX_DESK` | `/Users/jforbes/Documents/Development.nosync/ardupilot-starnav-extpos/.claude/fc-pm-artifacts/determinism-fix/deliveries` (the repo folder, never the Desktop: RT-191) |
+
+A git the tools run on the host never uses another repository than the one it is
+given: `replica.py`, `proof.py tests`, `devbox.sh` and `submodules.sh` drop
+`GIT_DIR` and the other variables `git rev-parse --local-env-vars` prints, which
+a git hook or `git rebase -x` passes down. The unit tests' own git goes through
+`tests/gitenv.py` for the same reason. Never run the suite under `git rebase -x`
+or a hook that does not clear them first.
 
 Long commands (image builds, full builds, `gtests.sh`, `replica.py check` and
 `run --wait`) can outlast a 600 s foreground shell: run them in the background,
@@ -98,8 +105,9 @@ $DET/devbox.sh python3 -m pytest -q Tools/autotest/unittest/<file>.py
 gtests.sh
 ```
 
-Builds and runs every `build/sitl/tests/test_*` binary in devbox under a
-`--debug` configure, then always restores
+Removes the `build/sitl/tests/test_*` files an earlier build left, so that only
+the tests this build makes run, then builds and runs every `test_*` binary in
+devbox under a `--debug` configure, and always restores
 `./waf configure --board sitl --no-submodule-update` (H3: four upstream death
 tests pass only in the debug build, and `test_baro_atmosphere` differs on
 arm64 without it). Each binary runs in its own directory, as `./waf check`
@@ -504,8 +512,10 @@ usable. It exits 0 only when both pass, 1 when either fails, and 2 when it
 cannot classify: an unreadable run or a `--det` with no rows, a stock universe
 that is empty or holds a name that is not a full Plane or QuadPlane test, a
 directory given twice, a control run not at 331c156c7c or a stock run not at
-74c45fc973 (each run's `run.json` `commit`), or a control or stock run on
-another image than `--det`'s. A log with no failure message matches no other.
+74c45fc973 (each run's `run.json` `commit`), a control or stock run on another
+image than `--det`'s, or a `--det-rerun` at another commit than `--det` (one
+whose `run.json` cannot be read is not refused: its REDs are DET-UNSTABLE). A
+log with no failure message matches no other.
 `classify.py signatures DIR` lists each RED's failure signature.
 
 D2's control is the free-running base: the local branch
@@ -562,12 +572,28 @@ with its user-site plant able to fire (`proof.py`'s own check, before anything
 runs), and every sample test present at SHA. It updates both replicas, then runs
 `gate-sample.txt` (23 tests) under saturated and then hostile, delivering each
 run as it lands (`{profile}` in DEST and TEXT names the profile). It compares
-the two runs and prints `GATE: PASS` (exit 0) or `GATE: FAIL: <reason>; ...`
-(exit 1); it exits 2, with one line on stderr, when it cannot run (DEST or
-TEXT that does not format, or any error). Besides a comparison that differs
-or cannot be made, an ERROR or LOST row and a plant violation, a FAIL reason
-is a run that exited 1 (it is still delivered) and any load problem a run
-recorded; a missing plant or load record counts too.
+the two runs and prints `GATE: PASS (verdicts pinned: <n> SUCCESS, <m> FAILURE)`
+(exit 0) or `GATE: FAIL: <reason>; ...` (exit 1); it exits 2, with one line on
+stderr, when it cannot run (DEST or TEXT that does not format, a sample that
+does not load, or any error). Besides a comparison that differs or cannot be
+made (the FAIL line gives compare's own reason: `IDENTITY`, `NOBIN`, no tests
+or an unreadable run), an ERROR or LOST row and a plant violation, a FAIL
+reason is a run that exited 1 (it is still delivered), any load problem a run
+recorded (a missing plant or load record counts too), and a run whose rows are
+not exactly the sample's tests: the gate names each test a run lacks or adds.
+
+**Verdicts are pinned.** Each line of `gate-sample.txt` is a full test name, a
+TAB and the verdict the gate expects for it, `SUCCESS` or `FAILURE`: today 22
+`SUCCESS` and `test.Plane.TakeoffTakeoff3` `FAILURE` (the verdicts of the
+recorded gate at fed95c2971, identical in both profiles). The gate fails, and
+names the test, the profile, the pinned verdict and the one it got, when either
+profile gives a sample test any other verdict, so a harness or SITL-HAL change
+that makes a test fail early in both profiles cannot pass because the two runs
+agree. A sample file with an empty list, a repeated name, or a line with no
+verdict or one other than `SUCCESS` or `FAILURE` is refused (exit 2). This
+replaces the earlier rule that any mix of `SUCCESS` and `FAILURE` passes. To
+change a pinned verdict on purpose, edit `gate-sample.txt` in the same change
+that alters the verdict.
 
 The gate is required before merging harness or SITL-HAL changes, and is part of
 the 4.7.3 re-stack's acceptance (design §8.8).

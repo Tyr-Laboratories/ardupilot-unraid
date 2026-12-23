@@ -50,7 +50,8 @@ REMOTE = "tyr-laboratories"
 DEFAULT_REF = "fcpm/determinism-fix-20261216"
 DEFAULT_WORKTREE = "/Users/jforbes/Documents/Development.nosync/ardupilot-starnav-extpos/.claude/worktrees/determinism-fix"
 DEFAULT_RUNS = "/Users/jforbes/Documents/Development.nosync/detfix-proof"
-DEFAULT_DESK = "/Users/jforbes/Desktop/determinism-fix"
+DEFAULT_DESK = ("/Users/jforbes/Documents/Development.nosync/ardupilot-starnav-extpos/"
+                ".claude/fc-pm-artifacts/determinism-fix/deliveries")
 RESULTS_DIR = "/data/autotest-results"
 WORKTREES_DIR = "/data/autotest-workdir/worktrees"
 POLL_S = 5
@@ -62,6 +63,16 @@ FETCH_CHUNK = 25
 FULL_TEST = re.compile(r"test\.\w+\.\w+")
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
 TEST_ID = re.compile(r"[\w-]+")
+
+# The variables that make git use a repository other than the one it is run in
+# (GIT_DIR and the rest): `git rev-parse --local-env-vars` prints them. A tool
+# run from a git hook or `git rebase -x` inherits them, and a git of its own
+# then reads, or writes, the caller's repository (tests/test_replica.py checks
+# this list against the installed git).
+LOCAL_GIT_ENV = ("GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+                 "GIT_OBJECT_DIRECTORY", "GIT_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE", "GIT_GRAFT_FILE",
+                 "GIT_INDEX_FILE", "GIT_NO_REPLACE_OBJECTS", "GIT_REPLACE_REF_BASE", "GIT_PREFIX", "GIT_SHALLOW_FILE",
+                 "GIT_COMMON_DIR")
 
 # The API is always on this machine: never send it through a configured proxy.
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -260,9 +271,17 @@ def deliver(fetch_dir, dest, lane):
     return green, red
 
 
+def git_env(env=None):
+    '''env (default os.environ) as a git that must act on the repository it
+    is told to gets it: without any of LOCAL_GIT_ENV. GIT_CONFIG_GLOBAL and
+    GIT_CONFIG_NOSYSTEM, which are not repository-locating, stay.'''
+    return {name: value for name, value in (os.environ if env is None else env).items() if name not in LOCAL_GIT_ENV}
+
+
 def _worktree_head():
     worktree = os.environ.get("DETFIX_WORKTREE") or DEFAULT_WORKTREE
-    proc = subprocess.run(["git", "-C", worktree, "rev-parse", "HEAD"], stdout=subprocess.PIPE, text=True)
+    proc = subprocess.run(["git", "-C", worktree, "rev-parse", "HEAD"], stdout=subprocess.PIPE, text=True,
+                          env=git_env())
     head = proc.stdout.strip()
     if proc.returncode != 0 or not FULL_SHA.fullmatch(head):
         raise RuntimeError(f"cannot read the HEAD of the worktree {worktree}")
