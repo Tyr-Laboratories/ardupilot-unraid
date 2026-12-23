@@ -87,6 +87,9 @@ RUN printf 'ardupilot ALL=(root) NOPASSWD: /bin/mount, /bin/umount, /usr/bin/mou
 #   submodules the fork's .gitmodules still points there (mavlink,
 #   DroneCAN/DSDL) resolve to the Tyr Laboratories forks, which hold the
 #   pinned commits; every other jack7169 URL goes to a dead path.
+# - Pushes to GitHub go to a dead path: the server only ever fetches.
+# - The tyr-laboratories remote is fetched over SSH with the deploy key
+#   bind-mounted read-only at /data/ssh (docker-compose.yml).
 RUN rm -f /etc/gitconfig && \
     git config --file /etc/ardupilot/gitconfig --add safe.directory '*' && \
     git config --file /etc/ardupilot/gitconfig --add url.https://github.com/Tyr-Laboratories/mavlink.git.insteadOf https://github.com/jack7169/mavlink && \
@@ -98,6 +101,10 @@ RUN rm -f /etc/gitconfig && \
     git config --file /etc/ardupilot/gitconfig --add url.file:///nonexistent/blocked-by-RT-150/.insteadOf git@github.com:jack7169/ && \
     git config --file /etc/ardupilot/gitconfig --add url.file:///nonexistent/blocked-by-RT-150/.insteadOf ssh://git@github.com/jack7169/ && \
     git config --file /etc/ardupilot/gitconfig --add url.file:///nonexistent/blocked-by-RT-150/.insteadOf git://github.com/jack7169/ && \
+    git config --file /etc/ardupilot/gitconfig --add url.file:///nonexistent/push-disabled/.pushInsteadOf https://github.com/ && \
+    git config --file /etc/ardupilot/gitconfig --add url.file:///nonexistent/push-disabled/.pushInsteadOf git@github.com: && \
+    git config --file /etc/ardupilot/gitconfig core.sshCommand \
+        'ssh -i /data/ssh/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=/data/ssh/known_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes' && \
     chmod 0644 /etc/ardupilot/gitconfig && \
     printf '[include]\n\tpath = /etc/ardupilot/gitconfig\n' > /root/.gitconfig && \
     gosu ardupilot git config --global include.path /etc/ardupilot/gitconfig
@@ -105,6 +112,7 @@ RUN rm -f /etc/gitconfig && \
 # Config files (paths relative to build context = repo root)
 COPY docker/bundled/config/supervisord.conf /etc/ardupilot/supervisord.conf
 COPY docker/bundled/config/Caddyfile /etc/ardupilot/Caddyfile
+COPY docker/bundled/config/remotes.json /etc/ardupilot/remotes.json
 COPY docker/local/gitconfig-check.sh /usr/local/sbin/
 COPY docker/bundled/config/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
