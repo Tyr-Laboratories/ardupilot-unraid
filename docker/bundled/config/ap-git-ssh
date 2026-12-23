@@ -19,9 +19,13 @@ case "$2" in
         exit 2
         ;;
 esac
-# A connection that stalls fails within about a minute instead of blocking its
-# fetch (and a starting entrypoint) for good
+# GitHub's SSH endpoint on port 443 (ssh.github.com), which presents
+# github.com's host keys (HostKeyAlias): from the server, TCP port 22 to
+# github.com is dropped intermittently, port 443 is not. A connection that
+# stalls fails within about a minute instead of blocking its fetch (and a
+# starting entrypoint) for good.
 exec /usr/bin/ssh -F /dev/null -i /run/ap-git-key/id_ed25519 -o IdentitiesOnly=yes \
     -o UserKnownHostsFile=/run/ap-git-key/known_hosts -o GlobalKnownHostsFile=/dev/null \
-    -o StrictHostKeyChecking=yes -o BatchMode=yes \
-    -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -- git@github.com "$2"
+    -o HostKeyAlias=github.com -o StrictHostKeyChecking=yes -o BatchMode=yes \
+    -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
+    -p 443 -- git@ssh.github.com "$2"
