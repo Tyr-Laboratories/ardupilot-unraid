@@ -2,14 +2,11 @@
 
 A self-hosted server for building custom ArduPilot firmware and running SITL autotests. Submit builds, run tests in parallel, and download firmware artifacts — all from a browser or CLI.
 
-**Server:** https://jforbes.us
-**Password:** _(provided separately)_
+**Server:** http://ap-build:8000 on the tailnet (Tailscale MagicDNS), or http://192.168.0.45:8000 on the LAN. It is not exposed publicly; ask for tailnet access.
 
 ## Browser Access
 
-1. Go to https://jforbes.us
-2. Enter the shared password
-3. Session lasts 24 hours
+Open http://ap-build:8000. No login is needed.
 
 **Key pages:**
 
@@ -30,17 +27,11 @@ A command-line tool that talks to the server's REST API. Every command submits H
 
 ```bash
 # Download the CLI and make it executable (requires curl and jq)
-curl -o ap-build https://jforbes.us/cli/ap-build && chmod +x ap-build
+curl -o ap-build http://ap-build:8000/cli/ap-build && chmod +x ap-build
 sudo mv ap-build /usr/local/bin/
 
-# Point to the public server and authenticate
-export AP_BUILD_URL=https://jforbes.us
-ap-build login    # Enter password when prompted — session lasts 24h
-```
-
-To skip the interactive prompt, set `AP_AUTH_PASSWORD`:
-```bash
-export AP_AUTH_PASSWORD=<password>
+# The default server is http://ap-build:8000; on the LAN:
+export AP_BUILD_URL=http://192.168.0.45:8000
 ```
 
 ### Build Firmware
@@ -98,7 +89,7 @@ ap-build batch summary <batch_id>
 
 ### Git Remotes
 
-The server has its own ArduPilot git repo. `origin` is upstream ArduPilot. To test branches from a fork, add the fork as a remote first:
+The server has its own ArduPilot git repo with two remotes: `origin` (upstream ArduPilot, read-only) and `tyr-laboratories` (the Tyr Laboratories fork). To test branches from another public fork, add it as a remote first. Such a remote lasts only until the server restarts (every start leaves only those two), so add it again if it is gone:
 
 ```bash
 # Check what remotes exist
@@ -118,7 +109,6 @@ ap-build test submit Plane test.Plane.ThrottleFailsafe \
 ### Quick Reference
 
 ```
-ap-build login                              Authenticate (24h session)
 ap-build list vehicles|versions|boards|...  Browse available options
 ap-build submit <vehicle> <ver> <board>     Submit firmware build
 ap-build status <build_id>                  Check build status
@@ -138,11 +128,11 @@ ap-build git branches --remote <name>       List remote branches
 
 ## API Docs
 
-Interactive Swagger UI: https://jforbes.us/autotest/api/docs
+Interactive Swagger UI: http://ap-build:8000/autotest/api/docs
 
 ## Notes
 
-- Tests run with `--speedup -1` (unlimited simulation speed) for fast results. At full server load (50+ concurrent tests), CPU contention can cause non-deterministic timing-sensitive failures — rerun flaky tests in a smaller batch to confirm
-- Up to 50 tests run in parallel — a batch compiles the binary once and shares it
+- Tests run in lockstep (`SIM_LOCKSTEP=1`, `SIM_DETERMINISTIC=1`, `--speedup 100`), so results do not depend on server load
+- Up to `MAX_SITL_INSTANCES` (250) slots run in parallel — a batch compiles the binary once and shares it
 - Build caches are shared: same commit + vehicle = instant binary reuse
 - Test results include dataflash logs, tlogs, and autotest output at `/results/<test_id>/`

@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+# AP_FLAKE8_CLEAN
+'''
+The permanent determinism gate (design 8.8): run a fixed sample under the
+saturated and hostile profiles at one commit and require identical results.
+Required before merging harness or SITL-HAL changes, and part of the 4.7.3
+re-stack's acceptance.
+
+gate.py --commit SHA --ref REF --out DIR [--sample FILE] [--desk DEST --lane TEXT]
+    Waits for both replicas (J11); requires the hostile replica to run the
+    local replica's image and manifest (H40) and its user-site plant to be
+    able to fire (proof.py's own check), and every sample test to exist at
+    SHA (proof.py tests); updates both replicas to REF; runs the sample
+    under saturated into DIR/saturated (whose run first builds SHA with an
+    unloaded warm-up, H12), then under hostile into DIR/hostile, delivering
+    each run as it lands when --desk is given ({profile} in DEST and TEXT
+    names the profile; J7, J8); compares the two runs (DIR/compare.txt) and
+    prints "GATE: PASS" (exit 0) or "GATE: FAIL: <reason>; ..." (exit 1).
+    Exit 2, with one line on stderr, when the gate cannot run: a replica down
+    or on another image or manifest, a hostile user-site plant that cannot
+    fire, a sample test missing at SHA, a failed update, a run that made no
+    rows, DEST or TEXT not formatting, any other error, or a usage error.
+
+FILE defaults to gate-sample.txt beside this script, one full test name per
+line. The gate fails on any difference compare.py reports (any compare error
+is "cannot compare"), a run that exited 1 or recorded a load problem (its
+load was not as its profile says), any ERROR or LOST row in either run, and
+any plant that ran on the hostile replica, pymavlink's or the user site's (a
+missing plant or load record counts too).
+'''
+
+import argparse
+import json
+import os
+import sys
+
+import compare
+import proof
+import replica
+
+DET = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_SAMPLE = os.path.join(DET, "gate-sample.txt")
+PROFILES = ("saturated", "hostile")
+
+
+class CannotRun(Exception):
+    '''The gate cannot run (exit 2).'''
+
+
+def load_sample(path: str) -> list[str]:
+    '''The sample's test names in file order. ValueError for an empty sample,
+    a name that is not a full Plane or QuadPlane test, or a repeated name.'''
+    with open(path, encoding="utf-8") as f:
+        names = [line.strip() for line in f if line.strip()]
+    bad = [name for name in names if not proof.FULL_TEST.fullmatch(name)]
+    if not names or bad or len(set(names)) != len(names):
+        raise ValueError(f"{path}: needs distinct full Plane or QuadPlane test names, one per line "
+                         f"({'bad: ' + ', '.join(bad) if bad else 'empty or repeated'})")
+    return names
+
+
+def gate_decision(compare_exit: int, sat: dict[str, proof.Row], hostile: dict[str, proof.Row],
+                  violations: list[str], exits: dict[str, int],
+                  load_problems: dict[str, list[str]]) -> tuple[bool, list[str]]:
+    '''(PASS, reasons): compare.py's exit; a run that exited 1 and each load
+    problem a run recorded (A2 Important 1: its load was not as its profile
+    says), both required for each profile (G1); every row that is not a
+    verdict of SUCCESS or FAILURE in either run; and every plant violation.'''
+    reasons = []
+    if compare_exit == 1:
+        reasons.append("verdicts or BINs differ")
+    elif compare_exit != 0:
+        reasons.append("cannot compare: identity mismatch")
+    reasons += [f"the {profile} run exited 1" for profile in PROFILES if exits[profile] == 1]
+    reasons += [f"load problem in {profile}: {problem}" for profile in PROFILES for problem in load_problems[profile]]
+    for profile, rows in (("saturated", sat), ("hostile", hostile)):
+        reasons += [f"{row.state} in {profile}: {test}" for test, row in sorted(rows.items())
+                    if row.state not in ("SUCCESS", "FAILURE")]
+    reasons += [f"hostile plant violation: {violation}" for violation in violations]
+    return not reasons, reasons
+
+
+def run_and_deliver(profile: str, commit: str, ref: str, out: str, tests: list[str], desk: str | None,
+                    lane: str | None, run_profile=proof.run_profile, desktop=proof.desktop) -> int:
+    '''run_profile(profile, commit, ref, out, tests)'s exit; a run that exits
+    0 or 1 is delivered first when desk is given (J7, J8).'''
+    rc = run_profile(profile, commit, ref, out, tests)
+    if rc in (0, 1) and desk is not None:
+        desktop(out, desk.format(profile=profile), lane.format(profile=profile))
+    return rc
+
+
+def _prepare(commit, ref, sample):
+    '''Both replicas up on one image and manifest, the hostile replica's
+    user-site plant able to fire, every sample test at commit, then both
+    replicas updated to ref; CannotRun or proof.Refused otherwise.'''
+    local, hostile = (proof.PROFILES[profile] for profile in PROFILES)
+    for p, which in ((local, "local"), (hostile, "hostile")):
+        try:
+            replica.wait_ready(p.api)
+        except RuntimeError as e:
+            raise CannotRun(f"the {which} replica is down ({p.api}): {e}") from None
+    identities = proof.container_identity(local.container), proof.container_identity(hostile.container)
+    if identities[0] != identities[1]:
+        raise CannotRun(f"{hostile.container} runs {identities[1]}, {local.container} {identities[0]}: "
+                        f"they must match (H40)")
+    proof._check_user_site_plant(hostile)      # a plant that cannot fire would pass the hostile run
+    listed = set(proof.list_tests(commit))
+    missing = [test for test in sample if test not in listed]
+    if missing:
+        raise CannotRun(f"not a test at {commit}: {', '.join(missing)}")
+    for p in (local, hostile):
+        rc, output = replica.git_update(p.api, ref)
+        print(output, file=sys.stderr)
+        if rc:
+            raise CannotRun(f"updating {p.api} to {ref} failed")
+
+
+def _compare(run_a, run_b, report):
+    '''compare.py's exit for the two runs (2 for any error, Task 31 ruling);
+    the rows and summary go to report, the summary to stdout.'''
+    try:
+        result = compare.compare_runs(run_a, run_b)
+    except Exception as e:
+        text, code = f"cannot compare: {e}\n", 2
+    else:
+        same = sum(1 for _, kind, _ in result.rows if kind == "SAME")
+        text = "".join("\t".join(row) + "\n" for row in result.rows)
+        text += f"SUMMARY tests={len(result.rows)} same={same} different={len(result.rows) - same}\n"
+        code = result.exit_code
+    with open(report, "w", encoding="utf-8") as f:
+        f.write(text)
+    print(text.splitlines()[-1])
+    return code
+
+
+def _violations(run):
+    '''The hostile run's plant violations; a missing record is one.'''
+    try:
+        with open(os.path.join(run, "run.json"), encoding="utf-8") as f:
+            violations = json.load(f).get("plant_violations")
+    except (OSError, ValueError, AttributeError) as e:
+        return [f"no plant record: {e}"]
+    return violations if isinstance(violations, list) else ["no plant record in run.json"]
+
+
+def _load_problems(run):
+    '''The load problems a run recorded; a missing record is one.'''
+    try:
+        with open(os.path.join(run, "run.json"), encoding="utf-8") as f:
+            problems = json.load(f).get("load_problems")
+    except (OSError, ValueError, AttributeError) as e:
+        return [f"no load record: {e}"]
+    return problems if isinstance(problems, list) else ["no load record in run.json"]
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="gate.py", description="The permanent determinism gate.")
+    p.add_argument("--commit", required=True, help="full 40-hex SHA")
+    p.add_argument("--ref", required=True, help="branch or full SHA the replicas fetch")
+    p.add_argument("--out", required=True, help="DIR: DIR/saturated, DIR/hostile and DIR/compare.txt")
+    p.add_argument("--sample", default=DEFAULT_SAMPLE, help="one full test name per line")
+    p.add_argument("--desk", help="deliver each run to DEST ({profile} names the profile)")
+    p.add_argument("--lane", help="the lane text ({profile} names the profile)")
+    try:
+        args = p.parse_args(argv)
+    except SystemExit as e:
+        return e.code
+    try:
+        if (args.desk is None) != (args.lane is None):
+            raise CannotRun("--desk and --lane go together")
+        for profile in PROFILES if args.desk is not None else ():
+            args.desk.format(profile=profile), args.lane.format(profile=profile)   # minor 1: before anything runs
+        if not proof.FULL_SHA.fullmatch(args.commit):
+            raise CannotRun(f"--commit needs a full 40-hex SHA: {args.commit}")
+        sample = load_sample(args.sample)
+        _prepare(args.commit, args.ref, sample)
+        runs, exits = {}, {}
+        for profile in PROFILES:
+            runs[profile] = os.path.join(args.out, profile)
+            exits[profile] = run_and_deliver(profile, args.commit, args.ref, runs[profile], sample, args.desk, args.lane,
+                                             run_profile=proof.run_profile, desktop=proof.desktop)
+            if exits[profile] not in (0, 1):
+                raise CannotRun(f"the {profile} run exited {exits[profile]} and made no rows")
+        compare_exit = _compare(runs["saturated"], runs["hostile"], os.path.join(args.out, "compare.txt"))
+        ok, reasons = gate_decision(compare_exit, proof.read_verdicts(runs["saturated"]),
+                                    proof.read_verdicts(runs["hostile"]), _violations(runs["hostile"]), exits=exits,
+                                    load_problems={profile: _load_problems(run) for profile, run in runs.items()})
+    except Exception as e:     # minor 1: the gate cannot run; one line, never a traceback
+        reason = str(e) if isinstance(e, (CannotRun, proof.Refused)) else f"{type(e).__name__}: {e}"
+        print("gate.py: " + " ".join(reason.split()), file=sys.stderr)
+        return 2
+    print("GATE: PASS" if ok else "GATE: FAIL: " + "; ".join(reasons))
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

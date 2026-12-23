@@ -2,13 +2,18 @@
 Autotest service — runs ArduPilot SITL tests and exposes results via API.
 Supports concurrent tests using git worktrees for isolation.
 """
+import ast
 import asyncio
+import ctypes
 import fcntl
 import json
 import logging
 import os
 import re
 import shutil
+import signal
+import socket
+import stat
 import subprocess
 import time
 import traceback
@@ -115,6 +120,24 @@ MAX_CACHED_TEMPLATES = 10
 build_cache: dict[str, dict] = {}
 BUILD_TEMPLATES_DIR = WORKDIR / "build_templates"
 MAX_CACHED_BUILDS = 10
+# waf's lock file at a build template's top, which records the environment the
+# template's configure ran in
+WAF_LOCK = ".lock-waf_linux_build"
+
+# WP8 hostile fix: the HOME of the processes that run the repository's code
+# for the service (_clean_env), and their git config, a file of the image that
+# only root writes (docker/local/Dockerfile, docker/bundled/Dockerfile)
+CLEAN_HOME = WORKDIR / "clean-home"
+CLEAN_GITCONFIG = "/etc/ardupilot/gitconfig"
+# Why a process the service starts keeps the service's own environment (run_cmd's
+# keep_env, _spawn_env); every other process runs in _clean_env()
+SHARED_REPO_GIT = ("git on the shared repo itself: fetching and resolving refs use the service's remotes and "
+                   "credentials, and run none of the repository's code")
+SUDO_MOUNT = "sudo mount or umount: sudo resets the environment itself, and neither runs the repository's code"
+# The image's own tool directories (the harness's FIXED_PATH too): the PATH of the clean environment and of the
+# service's own git and sudo, which keep the rest of its environment. The service's PATH starts with the shared
+# repo's Tools/autotest, a checkout, where a git or sudo must never resolve
+SYSTEM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 # Cache of failed build keys to avoid retrying broken builds.
 # Cleared on container restart. Key -> error message.
@@ -185,17 +208,29 @@ async def startup():
     # 1. Reload test history from disk
     load_persisted_tests()
 
-    # 2. Clean up orphaned test copies and buildlogs (plain dirs, just rm)
+    # 2. Clean up orphaned test copies and buildlogs (plain dirs, just rm),
+    # once each overlay work dir's root-owned work/ is gone (C6)
     if WORKTREES_DIR.exists():
+        for item in WORKTREES_DIR.iterdir():
+            if item.is_dir() and item.name.startswith(".work_"):
+                _clear_overlay_work(item.name.removeprefix(".work_"))
         for item in WORKTREES_DIR.iterdir():
             if item.is_dir():
                 shutil.rmtree(item, ignore_errors=True)
                 logger.info(f"Cleaned up test copy: {item.name}")
 
-    # 3. Reload build templates from disk into cache
+    # 3. Reload build templates from disk into cache, but drop those
+    # configured with submodule updates (R3), or not in the clean environment
+    # (WP8 hostile fix), which are rebuilt when used
     if BUILD_TEMPLATES_DIR.exists():
         for item in BUILD_TEMPLATES_DIR.iterdir():
-            if item.is_dir() and item.name.startswith("bld-"):
+            if item.is_dir() and item.name.startswith("bld-") and not _submodule_updates_off(item):
+                shutil.rmtree(item, ignore_errors=True)
+                logger.info(f"Dropped build template {item.name}: not configured with --no-submodule-update")
+            elif item.is_dir() and item.name.startswith("bld-") and not _configured_clean(item):
+                shutil.rmtree(item, ignore_errors=True)
+                logger.info(f"Dropped build template {item.name}: not configured in the clean environment")
+            elif item.is_dir() and item.name.startswith("bld-"):
                 # Dir name: bld-<16char_key>-<vehicle>
                 # Extract key: everything between first and last hyphen-segment
                 parts = item.name.split("-")
@@ -221,7 +256,7 @@ async def startup():
                 # Find full commit SHA
                 rc, out = await run_cmd(
                     ["git", "rev-parse", commit_prefix],
-                    cwd=ARDUPILOT_DIR, timeout=10,
+                    cwd=ARDUPILOT_DIR, timeout=10, keep_env=SHARED_REPO_GIT,
                 )
                 commit = out.strip() if rc == 0 else commit_prefix
                 template_cache[commit] = {"path": tpl, "last_used": time.time()}
@@ -233,16 +268,18 @@ async def startup():
             oldest_key = min(template_cache, key=lambda k: template_cache[k]["last_used"])
             oldest = template_cache.pop(oldest_key)
             try:
-                await run_cmd(["git", "worktree", "unlock", str(oldest["path"])], cwd=ARDUPILOT_DIR, timeout=10)
+                await run_cmd(["git", "worktree", "unlock", str(oldest["path"])], cwd=ARDUPILOT_DIR, timeout=10,
+                              keep_env=SHARED_REPO_GIT)
             except Exception:
                 pass
             try:
-                await run_cmd(["git", "worktree", "remove", "--force", str(oldest["path"])], cwd=ARDUPILOT_DIR, timeout=30)
+                await run_cmd(["git", "worktree", "remove", "--force", str(oldest["path"])], cwd=ARDUPILOT_DIR,
+                              timeout=30, keep_env=SHARED_REPO_GIT)
             except Exception:
                 shutil.rmtree(oldest["path"], ignore_errors=True)
             logger.info(f"Startup eviction: source template {oldest_key[:12]}")
 
-        await run_cmd(["git", "worktree", "prune"], cwd=ARDUPILOT_DIR)
+        await run_cmd(["git", "worktree", "prune"], cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT)
     logger.info("Startup cleanup complete")
 
 
@@ -297,15 +334,276 @@ def _worker_cpu_affinity():
         pass
 
 
+# WP8a: waf records the build template's absolute paths (its lock file's
+# run_dir, top_dir and out_dir; build/c4che's SRCROOT, BUILDROOT and INCLUDES)
+# and accepts its lock file only in a directory with the inode of a recorded
+# path. A test's copy lives at another path, so a waf build in it (Plane.Replay
+# builds tool/Replay) was refused as "not configured". Each test's process tree
+# therefore runs in a private mount namespace in which its copy is also mounted
+# at the template's path: every recorded path is the copy, waf builds there,
+# and what the test writes through those paths lands in its own copy, never in
+# the shared template or another test's copy. The test still runs in its copy's
+# own directory. The service has no capabilities, so the mount namespace
+# belongs to a new user namespace that maps only the service's uid and gid: the
+# test runs as the same user and groups, still without capabilities, and sees
+# files of other owners (root's) as owned by nobody.
+_CLONE_NEWNS = 0x00020000
+_CLONE_NEWUSER = 0x10000000
+_MS_BIND = 0x1000
+_MS_REC = 0x4000
+_MS_PRIVATE = 0x40000
+
+
+def _copy_at_template(copy: Path, template: Path, report: socket.socket):
+    """A preexec_fn that moves the test's process into a private user and mount
+    namespace in which copy is also mounted at template's path, then sends
+    "ns" on report, a datagram socket, with a descriptor of that namespace
+    attached (R2: the service holds it, recorded before the process can
+    exit). If a step fails, it sends "<step>: [Errno <n>] <reason>" instead
+    and raises, and then the test never starts: CPython replaces the exception
+    with a SubprocessError of its own, so report is how the service learns
+    which step failed."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    unshare = libc.unshare
+    unshare.argtypes = [ctypes.c_int]
+    mount = libc.mount
+    mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p]
+    uid, gid = os.getuid(), os.getgid()
+    id_maps = (("setgroups", b"/proc/self/setgroups", b"deny"),
+               ("uid_map", b"/proc/self/uid_map", b"%d %d 1" % (uid, uid)),
+               ("gid_map", b"/proc/self/gid_map", b"%d %d 1" % (gid, gid)))
+    source, target = os.fsencode(copy), os.fsencode(template)
+
+    def check(rc: int):
+        if rc != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+
+    def enter():
+        step = "unshare"
+        try:
+            check(unshare(_CLONE_NEWUSER | _CLONE_NEWNS))
+            for step, path, text in id_maps:
+                fd = os.open(path, os.O_WRONLY)
+                try:
+                    os.write(fd, text)
+                finally:
+                    os.close(fd)
+            # nothing mounted here propagates out of the namespace
+            step = "make-rprivate"
+            check(mount(b"none", b"/", None, _MS_REC | _MS_PRIVATE, None))
+            step = "bind"
+            check(mount(source, target, None, _MS_BIND, None))
+            step = "hand over the mount namespace"
+            socket.send_fds(report, [b"ns"], [os.open("/proc/self/ns/mnt", os.O_RDONLY)])
+        except OSError as e:
+            try:
+                report.send(f"{step}: [Errno {e.errno}] {e.strerror}".encode(errors="replace"))
+            except OSError:
+                pass
+            raise
+    return enter
+
+
+def _received(sock: socket.socket) -> tuple[str, int | None]:
+    """The datagram the test's process sent on sock before it exec'd or
+    failed to start, and the descriptor it carried: ("", None) if none. It
+    sent before the service saw it start or fail, so nothing waits here."""
+    sock.setblocking(False)
+    try:
+        msg, fds, _, _ = socket.recv_fds(sock, 4096, 1)
+    except OSError:
+        return "", None
+    for fd in fds:
+        # received descriptors are inheritable; no child of the service may hold the test's namespace (H1)
+        os.set_inheritable(fd, False)
+    return msg.decode(errors="replace"), (fds[0] if fds else None)
+
+
+def _ns_identity(st: os.stat_result) -> tuple[int, int]:
+    return st.st_dev, st.st_ino
+
+
+def _release_mnt_ns(test_info: dict) -> None:
+    """Close the test's held mount namespace, once its last kill has run."""
+    fd = test_info.pop("mnt_ns", None)
+    if fd is not None:
+        os.close(fd)
+
+
+def _state_for_returncode(rc: int) -> str:
+    """A test's final state from autotest.py's exit code: 0 is SUCCESS; 3
+    (autotest's infrastructure-error exit) or a negative code (killed by a
+    signal) is ERROR; anything else is FAILURE."""
+    if rc == 0:
+        return "SUCCESS"
+    if rc == 3 or rc < 0:
+        return "ERROR"
+    return "FAILURE"
+
+
+def _result_line(rc: int) -> str:
+    """The log line that records a test's exit code."""
+    state = _state_for_returncode(rc)
+    if state == "SUCCESS":
+        return "\nAll tests passed!\n"
+    if state == "ERROR":
+        return f"\nInfrastructure error (exit code {rc})\n"
+    return f"\nTests failed (exit code {rc})\n"
+
+
+def _kill_test_processes(test_id: str, proc) -> None:
+    """RT-174: once a test has ended or been cancelled, kill its session's
+    process group, any process whose executable or working directory is in
+    its worktree, and every process in its private mount namespace, so no
+    process outlives its test. In that namespace a process can sit in the
+    copy through the template's path (waf and its compilers do), which the
+    path rule does not see. The service holds the namespace from the test's
+    start to its last kill, so no other namespace can take its identity."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    root = WORKTREES_DIR / test_id
+    held = tests.get(test_id, {}).get("mnt_ns")
+    ns = _ns_identity(os.fstat(held)) if held is not None else None
+    for p in psutil.process_iter(["exe", "cwd"]):
+        paths = [Path(x) for x in (p.info["exe"], p.info["cwd"]) if x]
+        mine = any(x == root or root in x.parents for x in paths)
+        if not mine and ns is not None:
+            try:
+                mine = _ns_identity(os.stat(f"/proc/{p.pid}/ns/mnt")) == ns
+            except OSError:
+                pass
+        if mine:
+            try:
+                p.kill()
+            except psutil.Error:
+                pass
+
+
+def _clean_env() -> dict[str, str]:
+    """WP8 hostile fix: the whole environment of every process that runs the
+    repository's code for the service (making a commit's templates: git's
+    checkouts, waf's configure and build, bytecode compilation; listing the
+    test suites), all but a test's autotest.py, which makes its own.
+    Constants, so nothing in the service's environment or its user's home
+    reaches that code. PATH finds python3, git and the compilers, without the
+    service's first entry (the shared repo's Tools/autotest, which its
+    PYTHONPATH names too); HOME is CLEAN_HOME, since pymavlink, which the
+    build imports through dronecan, loads $HOME/.pymavlink/mavextra.py;
+    PYTHONNOUSERSITE keeps user site-packages out wherever HOME is; LANG and
+    LC_ALL make Python read and write UTF-8 text; GIT_CONFIG_GLOBAL is the git
+    config the submodule step needs (RT-150's URL rewrites and
+    safe.directory; on the replica, protocol.file.allow for the local module
+    stores too), which submodule recursion keeps: it is not one of git's
+    local-env-vars, which git-submodule clears."""
+    return {
+        "PATH": SYSTEM_PATH,
+        "HOME": str(CLEAN_HOME),
+        "PYTHONNOUSERSITE": "1",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "GIT_CONFIG_GLOBAL": CLEAN_GITCONFIG,
+    }
+
+
+class UncleanEnvironment(Exception):
+    """The clean environment is not what _clean_env needs, so nothing starts
+    in it: an infrastructure error. Not a RuntimeError, which the caller of
+    get_or_create_build_template reports as a build failure."""
+
+
+def _make_clean_home():
+    """Make CLEAN_HOME if it is missing, require an empty directory (not a
+    link) of the service's own, and leave it read-only (mode 0500), so that
+    nothing but the service can write in it. A file found in it is an error,
+    never cleared: something put it there."""
+    CLEAN_HOME.mkdir(mode=0o500, parents=True, exist_ok=True)
+    found = CLEAN_HOME.lstat()
+    if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.getuid():
+        raise UncleanEnvironment(f"{CLEAN_HOME}, the HOME of the repository's code, is not a directory of the "
+                                 f"service's own")
+    CLEAN_HOME.chmod(0o500)
+    names = sorted(os.listdir(CLEAN_HOME))
+    if names:
+        raise UncleanEnvironment(f"{CLEAN_HOME}, the HOME of the repository's code, is not empty: {', '.join(names)}")
+
+
+def _check_clean_gitconfig():
+    """Require CLEAN_GITCONFIG to be a regular file of root's, not a link,
+    that no group or other user can write and the service user can read,
+    before any git the service runs. Git reads the file three ways: the
+    clean environment names it as GIT_CONFIG_GLOBAL; git on the shared repo
+    reads it as its system config, GIT_CONFIG_SYSTEM, as the entrypoint's git
+    does; and the service user's global config includes it. Git runs as if a
+    missing file were empty, however it is named, and skips a file it cannot
+    read as GIT_CONFIG_GLOBAL, so without this check RT-150's URL rewrites
+    could be lost without a word; a file its group or others can write could
+    lose them too. The service user reads root's
+    file through its "other" read bit, which is required. The directory that
+    holds the file must be root's too, and writable by root alone, or the
+    file could be replaced between this check and git's read."""
+    try:
+        found = os.lstat(CLEAN_GITCONFIG)
+        mode = stat.filemode(found.st_mode)
+        parent = os.path.dirname(CLEAN_GITCONFIG)
+        held = os.stat(parent)
+        if not stat.S_ISREG(found.st_mode) or found.st_uid != 0:
+            why = f"is not a regular file of root's: {mode}, uid {found.st_uid}"
+        elif found.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            why = f"is writable by its group or others: {mode}"
+        elif not found.st_mode & stat.S_IROTH or not os.access(CLEAN_GITCONFIG, os.R_OK):
+            why = f"is not readable by the service user: {mode}"
+        elif not stat.S_ISDIR(held.st_mode) or held.st_uid != 0 or held.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+            why = (f"is in {parent}, which is not a directory of root's that only root can write: "
+                   f"{stat.filemode(held.st_mode)}, uid {held.st_uid}")
+        else:
+            why = None
+    except OSError as e:
+        why = f"cannot be read: {e}"
+    if why is not None:
+        raise UncleanEnvironment(f"{CLEAN_GITCONFIG}, the git config with RT-150's URL rewrites, {why}")
+
+
+def _spawn_env(keep_env: str | None) -> dict[str, str] | None:
+    """The environment of a process the service starts: _clean_env(), once
+    its HOME is made (or found) empty and its git config is root's file,
+    unless keep_env says why the process keeps the service's own, with
+    SYSTEM_PATH as its PATH: Python finds the program to start on the PATH of
+    the environment it is given, and git and sudo find theirs on it too, so
+    none resolves through the shared repo's Tools/autotest, first on the
+    service's PATH. Git on the shared repo keeps it, starts only on the same git
+    config check, and reads that file as its system config
+    (GIT_CONFIG_SYSTEM; the image has no /etc/gitconfig for it to replace,
+    and GIT_CONFIG_NOSYSTEM is dropped). Every git it starts inherits that,
+    submodule recursion at any depth included: git-submodule clears only the
+    variables `git rev-parse --local-env-vars` lists, and GIT_CONFIG_SYSTEM
+    is not one of them, as GIT_CONFIG_COUNT is. So RT-150's URL rewrites do
+    not hang on the include in the service user's ~/.gitconfig. The
+    service's environment has no GIT_CONFIG_* variable of its own."""
+    if keep_env == SHARED_REPO_GIT:
+        _check_clean_gitconfig()
+        env = {name: value for name, value in os.environ.items() if name != "GIT_CONFIG_NOSYSTEM"}
+        return dict(env, PATH=SYSTEM_PATH, GIT_CONFIG_SYSTEM=CLEAN_GITCONFIG)
+    if keep_env:
+        return dict(os.environ, PATH=SYSTEM_PATH)
+    _make_clean_home()
+    _check_clean_gitconfig()
+    return _clean_env()
+
+
 async def run_cmd(cmd: list[str], cwd: str | Path | None = None,
                   timeout: int = 300, log_cb=None,
-                  preexec_fn=None) -> tuple[int, str]:
+                  preexec_fn=None, keep_env: str | None = None) -> tuple[int, str]:
+    # keep_env: why cmd keeps the service's environment; without it, cmd runs in _clean_env()
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
         cwd=cwd,
         preexec_fn=preexec_fn,
+        env=_spawn_env(keep_env),
     )
     try:
         if log_cb:
@@ -343,7 +641,7 @@ async def ensure_repo(log_cb=None):
         rc, out = await run_cmd(
             ["git", "clone", "--progress", "--recurse-submodules",
              "https://github.com/ArduPilot/ardupilot.git", str(ARDUPILOT_DIR)],
-            timeout=600, log_cb=log_cb,
+            timeout=600, log_cb=log_cb, keep_env=SHARED_REPO_GIT,
         )
         if rc != 0:
             raise RuntimeError(f"Failed to clone: {out}")
@@ -360,7 +658,7 @@ async def ensure_repo(log_cb=None):
         rc, out = await run_cmd(
             ["git", "submodule", "update", "--init", "--recursive",
              "--depth", "1", f"--jobs={cpu_count}"],
-            cwd=ARDUPILOT_DIR, timeout=600, log_cb=log_cb,
+            cwd=ARDUPILOT_DIR, timeout=600, log_cb=log_cb, keep_env=SHARED_REPO_GIT,
         )
         if rc != 0:
             logger.warning(f"Submodule init issue: {out}")
@@ -375,12 +673,12 @@ async def commit_is_local(commit_or_ref: str, remote_name: str) -> tuple[bool, s
     # Try as full SHA or tag
     rc, out = await run_cmd(
         ["git", "cat-file", "-t", commit_or_ref],
-        cwd=ARDUPILOT_DIR,
+        cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT,
     )
     if rc == 0:
         rc2, sha = await run_cmd(
             ["git", "rev-parse", "--verify", f"{commit_or_ref}^{{commit}}"],
-            cwd=ARDUPILOT_DIR,
+            cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT,
         )
         if rc2 == 0:
             return True, sha.strip()
@@ -389,7 +687,7 @@ async def commit_is_local(commit_or_ref: str, remote_name: str) -> tuple[bool, s
     if len(commit_or_ref) < 40:
         rc, out = await run_cmd(
             ["git", "rev-parse", "--verify", f"refs/remotes/{remote_name}/{commit_or_ref}"],
-            cwd=ARDUPILOT_DIR,
+            cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT,
         )
         if rc == 0:
             return True, out.strip()
@@ -404,12 +702,12 @@ async def fetch_remote(remote_name: str, remote_url: str | None = None, ref: str
 
     if remote_url:
         rc, out = await run_cmd(
-            ["git", "remote", "get-url", remote_name], cwd=ARDUPILOT_DIR
+            ["git", "remote", "get-url", remote_name], cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT
         )
         if rc != 0:
             rc, out = await run_cmd(
                 ["git", "remote", "add", remote_name, remote_url],
-                cwd=ARDUPILOT_DIR,
+                cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT,
             )
             output_lines.append(f"Added remote {remote_name}: {remote_url}")
         else:
@@ -417,7 +715,7 @@ async def fetch_remote(remote_name: str, remote_url: str | None = None, ref: str
             if current_url != remote_url:
                 await run_cmd(
                     ["git", "remote", "set-url", remote_name, remote_url],
-                    cwd=ARDUPILOT_DIR,
+                    cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT,
                 )
                 output_lines.append(
                     f"Updated remote {remote_name}: {current_url} -> {remote_url}"
@@ -439,7 +737,7 @@ async def fetch_remote(remote_name: str, remote_url: str | None = None, ref: str
             try:
                 result = subprocess.run(
                     fetch_cmd, cwd=ARDUPILOT_DIR,
-                    capture_output=True, timeout=300,
+                    capture_output=True, timeout=300, env=_spawn_env(SHARED_REPO_GIT),
                 )
                 return result.returncode, (result.stdout + result.stderr).decode(errors="replace")
             finally:
@@ -458,14 +756,14 @@ async def resolve_ref(remote_name: str, ref: str) -> str:
     if len(ref) < 40:
         rc, out = await run_cmd(
             ["git", "rev-parse", "--verify", f"{remote_name}/{ref}"],
-            cwd=ARDUPILOT_DIR,
+            cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT,
         )
         if rc == 0:
             return out.strip()
 
     rc, out = await run_cmd(
         ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"],
-        cwd=ARDUPILOT_DIR,
+        cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT,
     )
     if rc == 0:
         return out.strip()
@@ -614,7 +912,7 @@ async def overlay_mount(lower: Path, dest: Path) -> Path:
         ["sudo", "mount", "-t", "overlay", "overlay",
          "-o", f"lowerdir={lower},upperdir={upper},workdir={work}",
          str(dest)],
-        timeout=10,
+        timeout=10, keep_env=SUDO_MOUNT,
     )
     if rc != 0:
         # Fallback to cp if overlay not available
@@ -637,15 +935,52 @@ async def create_test_copy(test_id: str, template_path: Path) -> Path:
     return await overlay_mount(template_path, dest)
 
 
+def _clear_overlay_work(test_id: str):
+    """C6: overlayfs makes the work/ inside the overlay's work dir owned by
+    root with mode 0, so rmtree cannot enter it and the whole .work_<id>
+    leaked. The service may still rmdir it, as the owner of .work_<id>, once
+    it is empty. It is not empty after a test deleted files of the template
+    (waf's build does): the kernel leaves its shared whiteout (#<hex>) there.
+    The kernel clears work/ whenever an overlay is mounted on that work dir,
+    so mount and unmount one first, through the service's existing sudo
+    grant. Never while the test's copy is still mounted."""
+    copy_path = WORKTREES_DIR / test_id
+    upper = WORKTREES_DIR / f".upper_{test_id}"
+    inner = WORKTREES_DIR / f".work_{test_id}" / "work"
+    if not os.path.lexists(inner) or os.path.ismount(copy_path):
+        return
+    try:
+        os.rmdir(inner)
+        return
+    except OSError:
+        pass
+    # a work dir leaked by an earlier clean-up has lost its copy and upper dir
+    copy_path.mkdir(exist_ok=True)
+    upper.mkdir(exist_ok=True)
+    mount = subprocess.run(
+        ["sudo", "mount", "-t", "overlay", "overlay",
+         "-o", f"lowerdir={copy_path},upperdir={upper},workdir={inner.parent}", str(copy_path)],
+        capture_output=True, timeout=10, env=_spawn_env(SUDO_MOUNT))
+    if mount.returncode == 0:
+        subprocess.run(["sudo", "umount", str(copy_path)], capture_output=True, timeout=10,
+                       env=_spawn_env(SUDO_MOUNT))
+    try:
+        os.rmdir(inner)
+    except OSError as e:
+        logger.warning(f"Cannot remove {inner}: {e}")
+
+
 def cleanup_test_copy(test_id: str):
-    """Unmount overlay (if mounted) and remove the test copy."""
+    """Unmount overlay (if mounted) and remove the test copy, its overlay's
+    upper dir and its work dir."""
     copy_path = WORKTREES_DIR / test_id
     upper = WORKTREES_DIR / f".upper_{test_id}"
     work = WORKTREES_DIR / f".work_{test_id}"
 
     # Unmount overlay first (ignore error if it was a plain copy)
     subprocess.run(["sudo", "umount", str(copy_path)],
-                   capture_output=True, timeout=10)
+                   capture_output=True, timeout=10, env=_spawn_env(SUDO_MOUNT))
+    _clear_overlay_work(test_id)
 
     for p in (copy_path, upper, work):
         if p.exists():
@@ -687,6 +1022,29 @@ def build_target(vehicle: str) -> str:
     result is the waf build command. Suite/alias vehicles resolve to the plain
     vehicle so they share its cached build; everything else passes through."""
     return _VEHICLE_BUILD_TARGETS.get(vehicle, vehicle)
+
+
+def _submodule_updates_off(template: Path) -> bool:
+    """Whether the build template was configured with --no-submodule-update
+    (its build/c4che says so); False when it cannot tell, however reading it
+    fails (not UTF-8 included), so that the template is dropped."""
+    try:
+        cache = (template / "build" / "c4che" / "sitl_cache.py").read_text(encoding="utf-8")
+    except Exception:
+        return False
+    return re.search(r"^SUBMODULE_UPDATE = False$", cache, re.M) is not None
+
+
+def _configured_clean(template: Path) -> bool:
+    """Whether the build template's configure ran in _clean_env() (waf's lock
+    file records its environment); False when it cannot tell, however reading
+    or evaluating the record fails (not UTF-8, or a TypeError for {[]: 1}), so
+    that the template is dropped."""
+    try:
+        found = re.search(r"^environ = (.*)$", (template / WAF_LOCK).read_text(encoding="utf-8"), re.M)
+        return found is not None and ast.literal_eval(found.group(1)) == _clean_env()
+    except Exception:
+        return False
 
 
 def build_cache_key(commit: str, vehicle: str,
@@ -758,8 +1116,11 @@ async def get_or_create_build_template(
     if rc != 0:
         raise RuntimeError(f"Failed to copy source template: {out}")
 
-    # Configure
-    configure_cmd = ["python3", "./waf", "configure", "--board", "sitl"]
+    # Configure. R3: without submodule updates, as every submodule is
+    # already checked out (get_or_create_template): with them, every waf
+    # build in a test's copy runs waf's git_submodule tasks, git submodule
+    # status (and update) on the git metadata all copies of the commit share
+    configure_cmd = ["python3", "./waf", "configure", "--board", "sitl", "--no-submodule-update"]
     configure_cmd.extend(waf_configure_args)
     if log_cb:
         log_cb(f"=== Configure: {' '.join(configure_cmd)} ===\n")
@@ -909,6 +1270,10 @@ async def run_test_async(test_id: str, vehicle: str, test_target: str,
         # statustext dedup hashes can vary between batches and produce
         # different message timing — a real source of batch flakiness.
         "PYTHONHASHSEED": "0",
+        # WP8 hostile fix: the test's Python starts in the service user's HOME,
+        # so it would run that user's site-packages (.pth files, usercustomize)
+        # before autotest.py re-execs under harness_env
+        "PYTHONNOUSERSITE": "1",
     }
 
     pinned_commit = commit  # --commit flag from client (None if not pinned)
@@ -1043,6 +1408,7 @@ async def run_test_async(test_id: str, vehicle: str, test_target: str,
         await flush_log(test_info)
 
         instance_num = await sitl_instance_pool.get()
+        proc = None
         try:
             _set_state(test_info, "TESTING")
             test_info["log"] += f"=== SITL instance {instance_num} (ports {5760 + instance_num*10}+) ===\n"
@@ -1136,19 +1502,46 @@ async def run_test_async(test_id: str, vehicle: str, test_target: str,
             run_env["SIM_LOCKSTEP"] = "1"
             run_env["SIM_LOCKSTEP_INSTANCE"] = str(instance_num)
 
-            # --speedup 100: belt-and-suspenders for branches without
-            # the SIM_DETERMINISTIC patch.  High enough that SITL never
-            # sleeps between frames.
-            proc = await asyncio.create_subprocess_exec(
-                "python3", "Tools/autotest/autotest.py",
-                "--speedup", "100",
-                test_target,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-                cwd=wt_path,
-                env=run_env,
-                preexec_fn=_worker_cpu_affinity,
-            )
+            # WP8a: the test's copy is also at its build template's path;
+            # the test's process hands over that namespace on report_child,
+            # or reports why it could not start in it
+            report, report_child = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+            try:
+                enter_namespace = _copy_at_template(wt_path, build_tpl, report_child)
+
+                def preexec():
+                    _worker_cpu_affinity()
+                    enter_namespace()
+
+                # --speedup 100: belt-and-suspenders for branches without
+                # the SIM_DETERMINISTIC patch.  High enough that SITL never
+                # sleeps between frames.
+                try:
+                    # the test's own process keeps the service's environment, with its own
+                    # variables (test_env): its autotest.py re-execs under harness_env
+                    # (Tools/autotest/lockstep/hermetic.py), which replaces it
+                    proc = await asyncio.create_subprocess_exec(
+                        "python3", "Tools/autotest/autotest.py",
+                        "--speedup", "100",
+                        test_target,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.STDOUT,
+                        cwd=wt_path,
+                        env=run_env,
+                        preexec_fn=preexec,
+                        start_new_session=True,
+                    )
+                except subprocess.SubprocessError as e:
+                    why, _ = _received(report)
+                    raise RuntimeError(f"cannot start the test in its own namespace, with its copy at "
+                                       f"{build_tpl}: {why or e}") from e
+                # RT-174 (R2): held until the test's last kill
+                _, test_info["mnt_ns"] = _received(report)
+            finally:
+                report_child.close()
+                report.close()
+            if test_info["mnt_ns"] is None:
+                raise RuntimeError("the test's process did not hand over its mount namespace")
             test_info["process"] = proc
 
             line_count = 0
@@ -1164,15 +1557,16 @@ async def run_test_async(test_id: str, vehicle: str, test_target: str,
             await proc.wait()
             test_info["process"] = None
         finally:
+            # However the test ends, kill its processes before its slot's
+            # ports can go to another test
+            if proc is not None:
+                _kill_test_processes(test_id, proc)
+            _release_mnt_ns(test_info)
             # Return instance slot to pool
             sitl_instance_pool.put_nowait(instance_num)
 
-        if proc.returncode == 0:
-            _set_state(test_info, "SUCCESS")
-            test_info["log"] += "\nAll tests passed!\n"
-        else:
-            _set_state(test_info, "FAILURE")
-            test_info["log"] += f"\nTests failed (exit code {proc.returncode})\n"
+        _set_state(test_info, _state_for_returncode(proc.returncode))
+        test_info["log"] += _result_line(proc.returncode)
 
     except asyncio.CancelledError:
         _set_state(test_info, "CANCELLED")
@@ -1583,7 +1977,7 @@ async def _sync_test_to_admin(remote: str, vehicle: str, ref: str):
     try:
         # Get remote URL from git config
         rc, url = await run_cmd(
-            ["git", "remote", "get-url", remote], cwd=ARDUPILOT_DIR
+            ["git", "remote", "get-url", remote], cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT
         )
         if rc != 0:
             return
@@ -1632,7 +2026,7 @@ async def cancel_test(test_id: str):
 
     proc = t.get("process")
     if proc:
-        proc.kill()
+        _kill_test_processes(t["test_id"], proc)
     task = t.get("task")
     if task and not task.done():
         task.cancel()
@@ -1713,7 +2107,7 @@ async def cancel_batch(batch_id: str):
             continue
         proc = t.get("process")
         if proc:
-            proc.kill()
+            _kill_test_processes(t["test_id"], proc)
         task = t.get("task")
         if task and not task.done():
             task.cancel()
@@ -1895,13 +2289,13 @@ async def api_git_update(req: GitUpdateRequest):
     if len(req.ref) < 40:
         rc, _ = await run_cmd(
             ["git", "rev-parse", "--verify", f"{req.remote_name}/{req.ref}"],
-            cwd=ARDUPILOT_DIR,
+            cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT,
         )
         if rc == 0:
             checkout_ref = f"{req.remote_name}/{req.ref}"
 
     rc, out = await run_cmd(
-        ["git", "checkout", "-f", checkout_ref], cwd=ARDUPILOT_DIR
+        ["git", "checkout", "-f", checkout_ref], cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT
     )
     checkout_out = f"Checkout {checkout_ref}: {'OK' if rc == 0 else 'FAILED'}"
     if rc != 0:
@@ -1909,11 +2303,11 @@ async def api_git_update(req: GitUpdateRequest):
 
     rc, out = await run_cmd(
         ["git", "submodule", "update", "--init", "--recursive"],
-        cwd=ARDUPILOT_DIR, timeout=300,
+        cwd=ARDUPILOT_DIR, timeout=300, keep_env=SHARED_REPO_GIT,
     )
     sub_out = f"Submodules: {'OK' if rc == 0 else 'FAILED'}"
 
-    rc, out = await run_cmd(["git", "log", "--oneline", "-1"], cwd=ARDUPILOT_DIR)
+    rc, out = await run_cmd(["git", "log", "--oneline", "-1"], cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT)
     head_out = f"HEAD: {out.strip()}"
 
     return {
@@ -1926,7 +2320,7 @@ async def api_git_update(req: GitUpdateRequest):
 async def list_git_remotes():
     if not (ARDUPILOT_DIR / "waf").exists():
         return {"remotes": {}}
-    rc, out = await run_cmd(["git", "remote", "-v"], cwd=ARDUPILOT_DIR)
+    rc, out = await run_cmd(["git", "remote", "-v"], cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT)
     remotes = {}
     for line in out.strip().splitlines():
         parts = line.split()
@@ -1940,7 +2334,7 @@ async def list_git_branches(remote: str = "origin"):
     if not (ARDUPILOT_DIR / "waf").exists():
         return {"branches": []}
     rc, out = await run_cmd(
-        ["git", "branch", "-r", "--list", f"{remote}/*"], cwd=ARDUPILOT_DIR
+        ["git", "branch", "-r", "--list", f"{remote}/*"], cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT
     )
     branches = [
         b.strip().removeprefix(f"{remote}/")
@@ -1956,9 +2350,9 @@ async def list_git_tags(remote: str | None = None):
         return {"tags": []}
     if remote:
         await run_cmd(
-            ["git", "fetch", remote, "--tags"], cwd=ARDUPILOT_DIR, timeout=120
+            ["git", "fetch", remote, "--tags"], cwd=ARDUPILOT_DIR, timeout=120, keep_env=SHARED_REPO_GIT
         )
-    rc, out = await run_cmd(["git", "tag", "--sort=-creatordate"], cwd=ARDUPILOT_DIR)
+    rc, out = await run_cmd(["git", "tag", "--sort=-creatordate"], cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT)
     tags = [t.strip() for t in out.strip().splitlines() if t.strip()]
     return {"tags": tags[:200]}
 
@@ -1967,20 +2361,20 @@ async def list_git_tags(remote: str | None = None):
 async def add_git_remote(req: AddRemoteRequest):
     await ensure_repo()
     rc, _ = await run_cmd(
-        ["git", "remote", "get-url", req.name], cwd=ARDUPILOT_DIR
+        ["git", "remote", "get-url", req.name], cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT
     )
     if rc == 0:
         raise HTTPException(400, f"Remote '{req.name}' already exists")
 
     rc, out = await run_cmd(
-        ["git", "remote", "add", req.name, req.url], cwd=ARDUPILOT_DIR
+        ["git", "remote", "add", req.name, req.url], cwd=ARDUPILOT_DIR, keep_env=SHARED_REPO_GIT
     )
     if rc != 0:
         raise HTTPException(400, f"Failed to add remote: {out}")
 
     rc, out = await run_cmd(
         ["git", "fetch", req.name, "--tags"],
-        cwd=ARDUPILOT_DIR, timeout=300,
+        cwd=ARDUPILOT_DIR, timeout=300, keep_env=SHARED_REPO_GIT,
     )
 
     # Sync to admin panel so the remote appears in the UI

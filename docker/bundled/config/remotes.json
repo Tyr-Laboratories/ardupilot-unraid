@@ -1,0 +1,23 @@
+[
+  {
+    "name": "origin",
+    "url": "https://github.com/ArduPilot/ardupilot.git",
+    "vehicles": []
+  },
+  {
+    "name": "tyr-laboratories",
+    "url": "git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git",
+    "vehicles": [
+      {
+        "name": "Plane",
+        "releases": [
+          {
+            "release_type": "branch",
+            "version_number": "feature/extpos-kalman-fusion-4.7",
+            "commit_reference": "refs/heads/feature/extpos-kalman-fusion-4.7"
+          }
+        ]
+      }
+    ]
+  }
+]

@@ -1,4 +1,11 @@
-version: "3.8"
+# The bundled server (see Dockerfile). Always name the service:
+#
+#   docker-compose up -d --build ardupilot
+#
+# Reachable on the LAN at http://<server>:8000 and, once the tailscale sidecar
+# is authenticated, on the tailnet at http://ap-build:8000. Nothing is exposed
+# publicly.
+name: ap-build
 
 services:
   # --- Bundled ArduPilot server (all services in one container) ---
@@ -6,24 +13,29 @@ services:
     build:
       context: ../..
       dockerfile: docker/bundled/Dockerfile
+    image: ap-build-bundled:latest
     container_name: ardupilot-bundled
+    hostname: ap-build
     restart: always
     cap_add:
-      - SYS_ADMIN
+      - SYS_ADMIN            # overlay mounts and namespaces for per-test worktrees
+    # The fork's lockstep SITL launcher pins SITL's resource limits
+    # (Tools/autotest/lockstep/hermetic.py) and refuses to start SITL when the
+    # hard limits it inherits cannot give them. RLIMIT_NPROC must be unlimited;
+    # Unraid caps it at 512911, which turned every lockstep test into an
+    # infrastructure ERROR.
+    ulimits:
+      nproc: -1
     ports:
       - "8000:8000"
-    networks:
-      default:
-        aliases:
-          - caddy
     environment:
       CBS_LOG_LEVEL: ${CBS_LOG_LEVEL:-INFO}
       CBS_BUILD_TIMEOUT_SEC: ${CBS_BUILD_TIMEOUT_SEC:-900}
       CBS_REMOTES_RELOAD_TOKEN: ${CBS_REMOTES_RELOAD_TOKEN:-}
       # Concurrent SITL autotest slots. Lockstep makes tests deterministic
-      # and load-independent, so we oversubscribe the 24 cores heavily; the
-      # autotest server auto-widens the per-slot port spacing above 24 slots
-      # (SITL_PORT_STRIDE_MULT) to stay collision-free.
+      # and load-independent, so we oversubscribe the 24 cores heavily. Slots
+      # whose ports collide with the container's own services are never used
+      # (BANNED_SITL_SLOTS in docker/autotest/app.py).
       MAX_SITL_INSTANCES: ${MAX_SITL_INSTANCES:-250}
     volumes:
       # Git-heavy volumes: native Docker volumes (btrfs/ext4 on vDisk, NOT shfs)
@@ -34,41 +46,38 @@ services:
       - shared-ardupilot:/data/shared-ardupilot:rw
       # Log-heavy volumes: bind mount to array (large storage, metadata-light)
       - ardupilot-buildlogs:/data/buildlogs:rw
-      # Deploy key for private git remotes. Bind-mounted from the array so it
-      # survives container recreation; /data is an anonymous volume, so a key
-      # written there is lost the moment the container is replaced.
+      # Deploy key for the tyr-laboratories remote (read-only on GitHub).
+      # Bind-mounted from the array so it survives container recreation; /data
+      # is an anonymous volume, so a key written there is lost the moment the
+      # container is replaced. The entrypoint copies it to a tmpfs only its
+      # apgit user can read and masks this mount inside the container.
       - ${SECRETS_DIR:-/mnt/user/appdata/ardupilot/secrets}/ssh:/data/ssh:ro
 
-  # --- Tailscale: separate tailnet access (optional sidecar) ---
-  # First run: docker exec ardupilot-tailscale tailscale up
-  # Follow the login URL to bind to your tailnet.
-  # State persists in tailscale-state volume — only needed once.
+  # --- Tailscale: tailnet access as http://ap-build:8000 (sidecar) ---
+  # Its own network namespace on the compose network, in userspace mode. Tailscale
+  # serve forwards the node's port 8000, and nothing else, to ardupilot:8000
+  # (config/tailscale-serve.json), so tailnet peers never reach the server's
+  # loopback services, and recreating ardupilot does not disturb it. The node
+  # must be authenticated before it starts: containerboot allows an interactive
+  # login only 60 s, then exits, and each restart asks for a new login. Either
+  # log in once with a one-off container on tailscale-state (README.md,
+  # "Tailscale login"), or set TS_AUTHKEY in .env for the first start. Then:
+  #   docker-compose up -d --no-deps tailscale
   tailscale:
-    image: tailscale/tailscale:latest
+    image: tailscale/tailscale:v1.104.7@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4
     container_name: ardupilot-tailscale
     restart: unless-stopped
-    network_mode: service:ardupilot
-    cap_add:
-      - NET_ADMIN
-      - SYS_MODULE
     environment:
+      TS_HOSTNAME: ap-build
       TS_STATE_DIR: /var/lib/tailscale
-      TS_USERSPACE: true
+      TS_USERSPACE: "true"
+      TS_SERVE_CONFIG: /config/serve.json
+      # used only while the state holds no login (TS_AUTH_ONCE)
+      TS_AUTHKEY: ${TS_AUTHKEY:-}
+      TS_AUTH_ONCE: "true"
     volumes:
       - tailscale-state:/var/lib/tailscale
-    depends_on:
-      - ardupilot
-
-  # --- Cloudflare Tunnel: public ingress (optional sidecar) ---
-  cloudflared:
-    image: cloudflare/cloudflared:latest
-    container_name: ardupilot-cloudflared
-    restart: unless-stopped
-    command: tunnel run
-    environment:
-      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN}
-    depends_on:
-      - ardupilot
+      - ./config/tailscale-serve.json:/config/serve.json:ro
 
 volumes:
   # Native Docker volumes — stored on Docker vDisk (btrfs), fast metadata ops

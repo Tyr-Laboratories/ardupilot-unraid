@@ -164,7 +164,7 @@ CAPABILITIES = {
                     "example_request": {
                         "vehicle_id": "plane",
                         "board_id": "CubeOrangePlus",
-                        "version_id": "ardupilot-refs-heads-master-e2f0bfbd",
+                        "version_id": "origin-refs-heads-master-e2f0bfbd",
                         "selected_features": ["HAL_ADSB_ENABLED"],
                     },
                 },
@@ -372,7 +372,7 @@ CAPABILITIES = {
                 {
                     "id": "add_git_remote",
                     "name": "Add Git Remote",
-                    "description": "Add a new git remote and fetch its refs",
+                    "description": "Add a new git remote and fetch its refs; it lasts until the container restarts, which keeps only origin and tyr-laboratories",
                     "method": "POST",
                     "path": "/autotest/api/git/add-remote",
                     "parameters": [
@@ -380,8 +380,8 @@ CAPABILITIES = {
                         {"name": "url", "in": "body", "type": "string", "required": True, "description": "Remote URL"},
                     ],
                     "example_request": {
-                        "name": "tyr-laboratories",
-                        "url": "git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git",
+                        "name": "myfork",
+                        "url": "https://github.com/<user>/ardupilot.git",
                     },
                 },
             ],
@@ -402,7 +402,7 @@ CAPABILITIES = {
                 {
                     "id": "add_remote",
                     "name": "Add Remote",
-                    "description": "Add a new build remote configuration",
+                    "description": "Add a new build remote configuration; it lasts until the container restarts, which keeps only origin and tyr-laboratories in remotes.json",
                     "method": "POST",
                     "path": "/admin/api/remotes",
                     "parameters": [
@@ -411,8 +411,8 @@ CAPABILITIES = {
                         {"name": "vehicles", "in": "body", "type": "array[object]", "required": True, "description": "Vehicle configurations with releases"},
                     ],
                     "example_request": {
-                        "name": "tyr-laboratories",
-                        "url": "git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git",
+                        "name": "myfork",
+                        "url": "https://github.com/<user>/ardupilot.git",
                         "vehicles": [{"name": "Plane", "releases": [{"release_type": "stable", "version_number": "4.5.0", "commit_reference": "v4.5.0"}]}],
                     },
                 },

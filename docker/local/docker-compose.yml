@@ -1,0 +1,37 @@
+# Local replica of the bundled server's SITL autotest service (see Dockerfile).
+#
+#   EXTPOS_REPO=/path/to/ardupilot-starnav-extpos \
+#     docker compose -f docker/local/docker-compose.yml up -d --build
+#
+# API: http://127.0.0.1:8000/autotest/api/...  (bound to this machine only)
+name: ap-build-local
+
+services:
+  ardupilot:
+    build:
+      context: ../..
+      dockerfile: docker/local/Dockerfile
+    image: ap-build-local:latest
+    container_name: ap-build-local
+    hostname: ap-build-local
+    restart: unless-stopped
+    cap_add:
+      - SYS_ADMIN            # overlay mounts and namespaces for per-test worktrees
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      MAX_SITL_INSTANCES: ${MAX_SITL_INSTANCES:-19}
+    volumes:
+      - autotest-workdir:/data/autotest-workdir:rw
+      - autotest-results:/data/autotest-results:rw
+      - shared-ardupilot:/data/shared-ardupilot:rw
+      - buildlogs:/data/buildlogs:rw
+      # The Tyr fork checkout, read-only: the 'tyr-laboratories' remote and the
+      # source of submodule objects. Never written by the container.
+      - ${EXTPOS_REPO:?set EXTPOS_REPO to the local ardupilot-starnav-extpos checkout}:/host/extpos:ro
+
+volumes:
+  autotest-workdir:
+  autotest-results:
+  shared-ardupilot:
+  buildlogs:

@@ -1,0 +1,7 @@
+{
+  "TCP": {
+    "8000": {
+      "TCPForward": "ardupilot:8000"
+    }
+  }
+}
