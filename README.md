@@ -505,10 +505,31 @@ docker logs -f ardupilot-bundled      # first start seeds the repositories (seve
 # 5. Verify
 curl http://localhost:8000/autotest/api/status   # repo_exists: true
 
-# 6. Tailscale (once): start the sidecar by name and open the login URL it prints
+# 6. Tailscale: log the node in once (below), then start the sidecar by name
 docker-compose up -d --no-deps tailscale
-docker logs ardupilot-tailscale
 ```
+
+#### Tailscale login
+
+The sidecar must find a logged-in node in its `ap-build_tailscale-state`
+volume (or a `TS_AUTHKEY` in `.env`): its containerboot allows an interactive
+login only 60 seconds, then exits, and every restart asks for a new login, so a
+login URL from its logs can expire before anyone uses it. Log in once with a
+one-off container on the same volume instead, while the sidecar is stopped:
+
+```bash
+TS_IMAGE=tailscale/tailscale:v1.104.7@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4
+docker run -d --name ap-build-ts-login -v ap-build_tailscale-state:/var/lib/tailscale \
+    --entrypoint tailscaled "$TS_IMAGE" --tun=userspace-networking --statedir=/var/lib/tailscale
+docker exec -it ap-build-ts-login tailscale up --hostname=ap-build --timeout=0   # open the URL it prints
+docker rm -f ap-build-ts-login
+docker-compose up -d --no-deps tailscale
+```
+
+The node's identity then lives in the volume and survives recreating the
+sidecar; never remove that volume. Alternatively set `TS_AUTHKEY` in `.env`
+(a key from the Tailscale admin console, never committed) before the first
+start: with `TS_AUTH_ONCE=true` it is used only while the volume holds no login.
 
 On first start the entrypoint seeds, from GitHub, the golden repo
 (`/data/shared-ardupilot`, shared by the autotest service and CustomBuild's
@@ -527,7 +548,9 @@ and masks `/data/ssh` with an empty tmpfs. git fetches with it only through
 `/usr/local/sbin/ap-git-ssh`, which `core.sshCommand` runs through sudo as
 `apgit` and which refuses anything but a fetch from a Tyr-Laboratories
 repository. So the services, and the tests and builds they run as the service
-user, can fetch with the key but never read it.
+user, can fetch with the key but never read it. It connects to GitHub's SSH
+endpoint on port 443 (`ssh.github.com`, checked against github.com's host
+keys): from the server, port 22 to github.com is dropped intermittently.
 RT-150: the two submodules the fork's `.gitmodules` still points at the
 jack7169 account (mavlink, DroneCAN/DSDL) resolve to `Tyr-Laboratories/mavlink`
 and `Tyr-Laboratories/DSDL`, and every other jack7169 URL goes to a dead path.
