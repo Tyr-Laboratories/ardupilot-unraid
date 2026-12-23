@@ -188,17 +188,20 @@ KNOWN = {
         "stock AP_Compass race: learning mixes samples from both offsets; lockstep's 20 ms gap exposes it; kept RED "
         "(t28-evidence/t28-inv-E.md #2)",
         r"NotAchievedException\('parameter COMPASS_OFS_X want=# got=#'\)",
-        # the learn still pending at the first poll after the offset write, then run
-        r"(?s)COMPASS_OFS_X is now 1100\.000000\n[^\n]*Got parameter value \(COMPASS_LEARN=3\.000000\)\n"
-        r".*?AP: CompassLearn: Finished"),
+        # within 20 lines of the offset write, in either print order: the learn finishes, and the first
+        # COMPASS_LEARN read is still 3 (a passing run's first read is 0)
+        r"COMPASS_OFS_X is now 1100\.000000\n(?=(?:[^\n]*\n){0,20}?[^\n]*AP: CompassLearn: Finished)"
+        r"(?:(?![^\n]*Got parameter value \(COMPASS_LEARN=)[^\n]*\n){0,20}"
+        r"[^\n]*Got parameter value \(COMPASS_LEARN=3\.000000\)"),
     "test.Plane.ExtPosRecordedOriginGPSConfigured": (
         "FORK-DEFECT",
         "AHRS takes ExtPos as origin at 3.24 s (AP_AHRS.cpp:1662-1681), so the recorded origin never loads "
         "(RT-187; t28-evidence/t28-inv-F.md #2)",
         r"NotAchievedException\('recorded origin never loaded with GPS configured but hardware absent \(##\)'\)",
-        # an origin set inside the 10 s grace, at a field elevation that is not the recorded origin's 0 m
-        r"AT-000\d\.\d: AP: EKF3 IMU0 origin set\n[^\n]*AP: EKF3 IMU1 origin set\n"
-        r"[^\n]*AP: Field Elevation Set: [1-9]\d*m"),
+        # an EKF3 origin set inside the 10 s grace, at a field elevation that is not the recorded origin's 0 m,
+        # with no EKF2 origin set (a boot with GPS) in the 3 lines before it or before that elevation
+        r"^(?:(?![^\n]*AP: EKF2 IMU\d origin set)[^\n]*\n){3}AT-000\d\.\d: AP: EKF3 IMU0 origin set\n"
+        r"(?:(?![^\n]*AP: EKF2 IMU\d origin set)[^\n]*\n){0,5}?[^\n]*AP: Field Elevation Set: [1-9]\d*m"),
     "test.Plane.DO_CHANGE_ALTITUDE": (
         "TEST-DEFECT",
         "the test serves no terrain, so terrain height reads 0; fixed upstream in be40f5985f (t28-evidence/t28-inv-B.md #3)",

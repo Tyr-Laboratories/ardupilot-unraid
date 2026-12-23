@@ -72,7 +72,11 @@ ANCHOR_LOGS = {
                                         "AT-0039.2: Got parameter value (COMPASS_LEARN=3.000000)\n"
                                         "AT-0039.2: Delaying 0.100000 seconds\nAT-0039.2: AP: CompassLearn: Initialised\n"
                                         "AT-0039.2: AP: CompassLearn: Finished\n"),
-    "test.Plane.ExtPosRecordedOriginGPSConfigured": ("AT-0003.2: AP: EKF3 IMU0 origin set\n"
+    "test.Plane.ExtPosRecordedOriginGPSConfigured": ("AT-0003.2:   statustext got=(AHRS: DCM active) want=(using "
+                                                     "recorded origin)\nAT-0003.2:   statustext got=(Throttle failsafe "
+                                                     "off) want=(using recorded origin)\n"
+                                                     "AT-0003.2: Delaying 1.000000 seconds\n"
+                                                     "AT-0003.2: AP: EKF3 IMU0 origin set\n"
                                                      "AT-0003.2: AP: EKF3 IMU1 origin set\n"
                                                      "AT-0003.3: AP: Field Elevation Set: 585m\n"),
     "test.Plane.DeadreckoningNoAirSpeed": ("AT-0321.0: Exception caught: GLOBAL_POSITION_INT diverged from simstate by "
@@ -81,17 +85,28 @@ ANCHOR_LOGS = {
                                            "AT-0321.0: AP: AHRS: EKF3 active\nAT-0322.0: set_parameters: ({})\n"),
     "test.Plane.FenceRetRally": "".join(CIRCLING.format(60 + 0.3 * n, 92.59) for n in range(40)),
 }
-# Passing runs of each anchored test in $DETFIX_RUNS (control, stock, or the det board before the RED appeared): its
-# anchor must not be found in their logs
+FINAL = "det-quiet-f3b5cb7acd"     # the Step 7 board at the final head
+# Each anchored entry's second evidence log: its RED on the final board, where the harness prints some lines in
+# another order (fix round 2: t28h's parameter-read fence prints CompassLearnInFlight's STATUSTEXTs first)
+FINAL_EVIDENCE = dict.fromkeys(ANCHOR_LOGS, FINAL)
+# Every passing run of each anchored test in $DETFIX_RUNS, at either head (control, stock, or the det board before
+# the RED appeared): its anchor must not be found in their logs
+FINAL_LANES = ["control-quiet-f3b5cb7acd", "control-saturated-f3b5cb7acd", "stock-reds-quiet-f3b5cb7acd",
+               "stock-reds-saturated-f3b5cb7acd"]
 PASSING_RUNS = {
     "test.Plane.FenceEnableDisableAux": ["control-quiet-9222f279bf", "stock-quiet-74c45fc973",
-                                         "stock-quiet-74c45fc973-8d06e41e"],
+                                         "stock-quiet-74c45fc973-8d06e41e"] + FINAL_LANES,
     "test.Plane.CompassLearnInFlight": ["control-quiet-9222f279bf", "stock-quiet-74c45fc973",
-                                        "stock-quiet-74c45fc973-8d06e41e"],
-    "test.Plane.ExtPosRecordedOriginGPSConfigured": ["control-quiet-9222f279bf"],
-    "test.Plane.DeadreckoningNoAirSpeed": [BOARD, "height-base-d7a5055dbd-1", "stock-quiet-74c45fc973"],
-    "test.Plane.FenceRetRally": ["stock-quiet-74c45fc973", "stock-quiet-74c45fc973-8d06e41e"],
+                                        "stock-quiet-74c45fc973-8d06e41e"] + FINAL_LANES,
+    "test.Plane.ExtPosRecordedOriginGPSConfigured": ["control-quiet-9222f279bf", "control-saturated-f3b5cb7acd"],
+    "test.Plane.DeadreckoningNoAirSpeed": [BOARD, "height-base-d7a5055dbd-1", "stock-quiet-74c45fc973"] + FINAL_LANES,
+    "test.Plane.FenceRetRally": ["stock-quiet-74c45fc973", "stock-quiet-74c45fc973-8d06e41e",
+                                 "stock-reds-quiet-f3b5cb7acd", "stock-reds-saturated-f3b5cb7acd"],
 }
+# CompassLearnInFlight's lines after the offset write, in the final board's order (det-quiet-f3b5cb7acd :337-342)
+COMPASS_FINAL_ORDER = ("AT-0039.2: COMPASS_OFS_X is now 1100.000000\nAT-0039.2: AP: CompassLearn: Initialised\n"
+                       "AT-0039.2: AP: CompassLearn: Finished\nAT-0039.2: Got parameter value (COMPASS_LEARN=3.000000)\n"
+                       "AT-0039.2: Delaying 0.100000 seconds\nAT-0039.4: Got parameter value (COMPASS_LEARN=0.000000)\n")
 
 
 def row(cls):
@@ -345,6 +360,52 @@ class ClassifyTest(unittest.TestCase):
             with self.subTest(test=test, case=name):
                 self.assertEqual(self.classify_one(test=test, det=("FAILURE", red), ctrl=PASSING).cls, "LAYER-DEFECT")
 
+    def test_compass_anchor_ignores_print_order(self):
+        # Fix round 2: CompassLearnInFlight's anchor holds when, after the offset write, the first COMPASS_LEARN read
+        # is 3 and the learn finishes within 20 lines, in either order: the harness's print order is not the root
+        # cause. A first read of 0 (every passing run), or no Finished within 20 lines of the write, falls through
+        compass = "test.Plane.CompassLearnInFlight"
+        write = "AT-0039.2: COMPASS_OFS_X is now 1100.000000\n"
+        finished = "AT-0039.2: AP: CompassLearn: Initialised\nAT-0039.2: AP: CompassLearn: Finished\n"
+        learn = "AT-0039.2: Got parameter value (COMPASS_LEARN={}.000000)\n".format
+        filler = "".join(f"AT-0039.3: AP: EKF2 IMU{n % 2} is using GPS\n" for n in range(20))
+        cases = [
+            ("the final board's order", COMPASS_FINAL_ORDER, "FORK-DEFECT"),
+            ("the 9222f279bf board's order", ANCHOR_LOGS[compass], "FORK-DEFECT"),
+            ("other lines between", write + "AT-0039.2: AP: EKF2 IMU0 is using GPS\n" + finished + learn(3), "FORK-DEFECT"),
+            ("a passing run's order: first read 0", write + finished + learn(0), "LAYER-DEFECT"),
+            ("first read 0, a later read 3", write + learn(0) + finished + learn(3), "LAYER-DEFECT"),
+            ("Finished only before the write", finished + write + learn(3), "LAYER-DEFECT"),
+            ("Finished more than 20 lines after the write", write + learn(3) + filler + finished, "LAYER-DEFECT"),
+            ("the first read more than 20 lines after the write", write + finished + filler + learn(3), "LAYER-DEFECT"),
+        ]
+        for name, lines, cls in cases:
+            with self.subTest(name):
+                red = lines + failed(compass, ROOT_CAUSED[compass])
+                self.assertEqual(self.classify_one(test=compass, det=("FAILURE", red), ctrl=PASSING).cls, cls)
+
+    def test_extpos_anchor_needs_a_gps_absent_origin(self):
+        # Fix round 2: ExtPosRecordedOriginGPSConfigured's anchor is an EKF3 origin set inside the 10 s grace at a
+        # non-zero field elevation with no EKF2 origin set around it. A later boot with GPS sets both EKFs' origins at
+        # 585 m (control-saturated-f3b5cb7acd :786-790, a passing run), in either order, and falls through
+        extpos = "test.Plane.ExtPosRecordedOriginGPSConfigured"
+        ekf2 = "AT-0005.2: AP: EKF2 IMU0 origin set\nAT-0005.2: AP: EKF2 IMU1 origin set\n"
+        ekf3 = "AT-0005.2: AP: EKF3 IMU0 origin set\nAT-0005.2: AP: EKF3 IMU1 origin set\n"
+        field = "AT-0005.2: AP: Field Elevation Set: 585m\n"
+        lead = "AT-0005.1: (BARO1_GND_PRESS) != (STAT_BOOTCNT)\n" * 3
+        cases = [
+            ("the GPS-absent boot", ANCHOR_LOGS[extpos], "FORK-DEFECT"),
+            ("other lines before the origin", lead + ekf3 + field, "FORK-DEFECT"),
+            ("a GPS boot: EKF2 then EKF3", lead + ekf2 + ekf3 + field, "LAYER-DEFECT"),
+            ("a GPS boot: EKF3 then EKF2", lead + ekf3 + ekf2 + field, "LAYER-DEFECT"),
+            ("the recorded origin's 0 m", lead + ekf3 + field.replace("585m", "0m"), "LAYER-DEFECT"),
+            ("after the 10 s grace", lead + (ekf3 + field).replace("AT-0005.2", "AT-0012.0"), "LAYER-DEFECT"),
+        ]
+        for name, lines, cls in cases:
+            with self.subTest(name):
+                red = lines + failed(extpos, ROOT_CAUSED[extpos])
+                self.assertEqual(self.classify_one(test=extpos, det=("FAILURE", red), ctrl=PASSING).cls, cls)
+
     def test_known_table(self):
         # every entry has a pass-list class (never one D2 or D3 fails on), a why that gives its root cause and source
         # in at most 160 characters, citing reports in the archive (t28-evidence/, K2), and a pattern no looser than
@@ -362,11 +423,12 @@ class ClassifyTest(unittest.TestCase):
     def test_known_patterns_match_their_evidence(self):
         # Each KNOWN entry's pattern is its RED's normalized signature in the run it was taken from (EVIDENCE, in
         # $DETFIX_RUNS), no looser: the RED is a FAILURE there, the pattern's one string is that signature, its
-        # anchor (if any) is in that log, and the entry applies to it. A missing run or log is an error, never a skip
+        # anchor (if any) is in that log, and the entry applies to it. Each anchored entry holds on the final board
+        # too (FINAL_EVIDENCE). A missing run or log is an error, never a skip
         runs = os.environ.get("DETFIX_RUNS") or replica.DEFAULT_RUNS
         self.assertEqual(sorted(EVIDENCE), sorted(classify.KNOWN))
-        for test, run in sorted(EVIDENCE.items()):
-            with self.subTest(test):
+        for test, run in sorted(EVIDENCE.items()) + sorted(FINAL_EVIDENCE.items()):
+            with self.subTest(test=test, run=run):
                 path = os.path.join(runs, run)
                 self.assertEqual(proof.read_verdicts(path)[test].state, "FAILURE")
                 with open(os.path.join(path, "tests", proof.family_name(test), "test.log"), encoding="latin-1") as f:
