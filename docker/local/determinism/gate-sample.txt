@@ -1,23 +1,23 @@
-test.Plane.GetCapabilities
-test.Plane.ThrottleFailsafe
-test.Plane.FRSkyD
-test.Plane.FRSkyPassThroughStatustext
-test.Plane.LTM
-test.Plane.MSP_DJI
-test.Plane.HIGH_LATENCY2
-test.Plane.SagetechMXS
-test.Plane.TakeoffTakeoff3
-test.Plane.WatchdogHome
-test.Plane.RebootPersistence
-test.Plane.Logging
-test.Plane.ScriptStats
-test.Plane.LoggedNamedValueFloat
-test.Plane.MAVFTP
-test.Plane.Parameters
-test.Plane.CPUFailsafe
-test.Plane.RunMissionScript
-test.Plane.ExtWindNaNFuzz
-test.Plane.DeterministicLuaOrder
-test.QuadPlane.VTOLQuicktune
-test.QuadPlane.Ship
-test.QuadPlane.ShipLanding
+test.Plane.GetCapabilities	SUCCESS
+test.Plane.ThrottleFailsafe	SUCCESS
+test.Plane.FRSkyD	SUCCESS
+test.Plane.FRSkyPassThroughStatustext	SUCCESS
+test.Plane.LTM	SUCCESS
+test.Plane.MSP_DJI	SUCCESS
+test.Plane.HIGH_LATENCY2	SUCCESS
+test.Plane.SagetechMXS	SUCCESS
+test.Plane.TakeoffTakeoff3	FAILURE
+test.Plane.WatchdogHome	SUCCESS
+test.Plane.RebootPersistence	SUCCESS
+test.Plane.Logging	SUCCESS
+test.Plane.ScriptStats	SUCCESS
+test.Plane.LoggedNamedValueFloat	SUCCESS
+test.Plane.MAVFTP	SUCCESS
+test.Plane.Parameters	SUCCESS
+test.Plane.CPUFailsafe	SUCCESS
+test.Plane.RunMissionScript	SUCCESS
+test.Plane.ExtWindNaNFuzz	SUCCESS
+test.Plane.DeterministicLuaOrder	SUCCESS
+test.QuadPlane.VTOLQuicktune	SUCCESS
+test.QuadPlane.Ship	SUCCESS
+test.QuadPlane.ShipLanding	SUCCESS

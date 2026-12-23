@@ -562,12 +562,26 @@ with its user-site plant able to fire (`proof.py`'s own check, before anything
 runs), and every sample test present at SHA. It updates both replicas, then runs
 `gate-sample.txt` (23 tests) under saturated and then hostile, delivering each
 run as it lands (`{profile}` in DEST and TEXT names the profile). It compares
-the two runs and prints `GATE: PASS` (exit 0) or `GATE: FAIL: <reason>; ...`
-(exit 1); it exits 2, with one line on stderr, when it cannot run (DEST or
-TEXT that does not format, or any error). Besides a comparison that differs
-or cannot be made, an ERROR or LOST row and a plant violation, a FAIL reason
-is a run that exited 1 (it is still delivered) and any load problem a run
-recorded; a missing plant or load record counts too.
+the two runs and prints `GATE: PASS (verdicts pinned: <n> SUCCESS, <m> FAILURE)`
+(exit 0) or `GATE: FAIL: <reason>; ...` (exit 1); it exits 2, with one line on
+stderr, when it cannot run (DEST or TEXT that does not format, a sample that
+does not load, or any error). Besides a comparison that differs or cannot be
+made, an ERROR or LOST row and a plant violation, a FAIL reason is a run that
+exited 1 (it is still delivered) and any load problem a run recorded; a
+missing plant or load record counts too.
+
+**Verdicts are pinned.** Each line of `gate-sample.txt` is a full test name, a
+TAB and the verdict the gate expects for it, `SUCCESS` or `FAILURE`: today 22
+`SUCCESS` and `test.Plane.TakeoffTakeoff3` `FAILURE` (the verdicts of the
+recorded gate at fed95c2971, identical in both profiles). The gate fails, and
+names the test, the profile, the pinned verdict and the one it got, when either
+profile gives a sample test any other verdict, so a harness or SITL-HAL change
+that makes a test fail early in both profiles cannot pass because the two runs
+agree. A sample file with an empty list, a repeated name, or a line with no
+verdict or one other than `SUCCESS` or `FAILURE` is refused (exit 2). This
+replaces the earlier rule that any mix of `SUCCESS` and `FAILURE` passes. To
+change a pinned verdict on purpose, edit `gate-sample.txt` in the same change
+that alters the verdict.
 
 The gate is required before merging harness or SITL-HAL changes, and is part of
 the 4.7.3 re-stack's acceptance (design §8.8).

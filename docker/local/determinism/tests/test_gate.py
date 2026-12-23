@@ -30,6 +30,8 @@ SAMPLE = ["test.Plane.GetCapabilities", "test.Plane.ThrottleFailsafe", "test.Pla
           "test.Plane.Parameters", "test.Plane.CPUFailsafe", "test.Plane.RunMissionScript", "test.Plane.ExtWindNaNFuzz",
           "test.Plane.DeterministicLuaOrder", "test.QuadPlane.VTOLQuicktune", "test.QuadPlane.Ship",
           "test.QuadPlane.ShipLanding"]
+# the verdict each sample test is pinned to: today's 22 SUCCESS, and TakeoffTakeoff3 FAILURE (a fork behaviour)
+PINNED = dict.fromkeys(SAMPLE, "SUCCESS") | {"test.Plane.TakeoffTakeoff3": "FAILURE"}
 SHA = "51a967c59be0c79f84ffec4d3e5bd2ba8641116a"
 A, B = "test.Plane.A", "test.Plane.B"
 DET_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -56,36 +58,99 @@ class GateTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.tmp = tmp.name
 
+    def sample_file(self, text):
+        path = os.path.join(self.tmp, "sample.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return path
+
     def test_sample(self):
-        self.assertEqual(gate.load_sample(os.path.join(DET_DIR, "gate-sample.txt")), SAMPLE)
+        self.assertEqual(gate.load_sample(os.path.join(DET_DIR, "gate-sample.txt")), (SAMPLE, PINNED))
         self.assertEqual(len(set(SAMPLE)), 23)
-        for text in (f"{A}\n{A}\n", "Plane.A\n", "\n"):
-            path = os.path.join(self.tmp, "bad.txt")
-            with open(path, "w", encoding="utf-8") as f:
-                f.write(text)
-            with self.assertRaises(ValueError, msg=text):
-                gate.load_sample(path)
+        self.assertEqual(list(PINNED.values()).count("FAILURE"), 1)
+        # the names in file order, each with its pinned verdict; blank lines are ignored
+        self.assertEqual(gate.load_sample(self.sample_file(f"{B}\tFAILURE\n\n{A}\tSUCCESS\n")),
+                         ([B, A], {A: "SUCCESS", B: "FAILURE"}))
+
+    def test_sample_refusals(self):
+        # I2: a sample is refused for an empty file, a name that is not a full test, a repeated name (whatever its
+        # verdicts), and a line with no verdict or one that is not SUCCESS or FAILURE: each names its line's problem
+        cases = [
+            ("empty file", "", "no tests"),
+            ("blank lines only", "\n\n", "no tests"),
+            ("not a full test name", "Plane.A\tSUCCESS\n", "Plane.A"),
+            ("repeated name", f"{A}\tSUCCESS\n{A}\tSUCCESS\n", f"{A} is repeated"),
+            ("repeated name, other verdict", f"{A}\tSUCCESS\n{A}\tFAILURE\n", f"{A} is repeated"),
+            ("no verdict", f"{A}\n", f"{A} has no verdict"),
+            ("a tab and no verdict", f"{A}\t\n", f"{A} has no verdict"),
+            ("the old format, names only", f"{A}\n{B}\n", f"{A} has no verdict"),
+            ("verdict after spaces", f"{A} SUCCESS\n", A),
+            ("unknown verdict", f"{A}\tPASS\n", "'PASS'"),
+            ("verdict in lower case", f"{A}\tsuccess\n", "'success'"),
+            ("an ERROR verdict", f"{A}\tERROR\n", "'ERROR'"),
+            ("a third column", f"{A}\tSUCCESS\textra\n", "'SUCCESS\\textra'"),
+        ]
+        for name, text, expected in cases:
+            with self.subTest(name), self.assertRaises(ValueError) as caught:
+                gate.load_sample(self.sample_file(text))
+            self.assertIn(expected, str(caught.exception))
+        # one good line does not rescue a bad one
+        with self.assertRaises(ValueError):
+            gate.load_sample(self.sample_file(f"{A}\tSUCCESS\n{B}\n"))
 
     def test_decision(self):
         good = rows(A="SUCCESS", B="FAILURE")
+        pinned = {A: "SUCCESS", B: "FAILURE"}
         exits, loads = {"saturated": 0, "hostile": 0}, {"saturated": [], "hostile": []}
-        self.assertEqual(gate.gate_decision(0, good, good, [], exits, loads), (True, []))
-        self.assertEqual(gate.gate_decision(1, good, good, [], exits, loads), (False, ["verdicts or BINs differ"]))
-        self.assertEqual(gate.gate_decision(2, good, good, [], exits, loads), (False, ["cannot compare: identity mismatch"]))
-        self.assertEqual(gate.gate_decision(0, rows(A="ERROR", B="FAILURE"), good, [], exits, loads),
+        self.assertEqual(gate.gate_decision(0, good, good, [], exits, loads, pinned), (True, []))
+        self.assertEqual(gate.gate_decision(1, good, good, [], exits, loads, pinned), (False, ["verdicts or BINs differ"]))
+        self.assertEqual(gate.gate_decision(2, good, good, [], exits, loads, pinned),
+                         (False, ["cannot compare: identity mismatch"]))
+        self.assertEqual(gate.gate_decision(0, rows(A="ERROR", B="FAILURE"), good, [], exits, loads, pinned),
                          (False, ["ERROR in saturated: test.Plane.A"]))
-        self.assertEqual(gate.gate_decision(0, good, rows(A="LOST", B="FAILURE"), [], exits, loads),
+        self.assertEqual(gate.gate_decision(0, good, rows(A="LOST", B="FAILURE"), [], exits, loads, pinned),
                          (False, ["LOST in hostile: test.Plane.A"]))
-        self.assertEqual(gate.gate_decision(0, good, good, ["['Tools/autotest/autotest.py']"], exits, loads),
+        self.assertEqual(gate.gate_decision(0, good, good, ["['Tools/autotest/autotest.py']"], exits, loads, pinned),
                          (False, ["hostile plant violation: ['Tools/autotest/autotest.py']"]))
-        self.assertEqual(gate.gate_decision(0, good, good, [], dict(exits, hostile=1), dict(loads, saturated=["x"])),
+        self.assertEqual(gate.gate_decision(0, good, good, [], dict(exits, hostile=1), dict(loads, saturated=["x"]), pinned),
                          (False, ["the hostile run exited 1", "load problem in saturated: x"]))
         # G1: the runs' exits and load problems are required, for each profile: a caller cannot skip those checks
         with self.assertRaises(TypeError):
             gate.gate_decision(0, good, good, [])
         for name, args in (("exits", ({"saturated": 0}, loads)), ("load problems", (exits, {"hostile": []}))):
             with self.subTest(name), self.assertRaises(KeyError):
-                gate.gate_decision(0, good, good, [], *args)
+                gate.gate_decision(0, good, good, [], *args, pinned)
+
+    def test_decision_pins_verdicts(self):
+        # I2: the sample pins each test's verdict, and a run whose verdict differs fails the gate even when both
+        # profiles agree (compare says SAME): the paths the sample covers did not run as pinned. A pinned FAILURE
+        # is a pass when both profiles fail it; a pinned SUCCESS that fails, or a pinned FAILURE that passes, is not
+        pinned = {A: "SUCCESS", B: "FAILURE"}
+        exits, loads = {"saturated": 0, "hostile": 0}, {"saturated": [], "hostile": []}
+
+        def decide(sat, hostile, expected=pinned):
+            return gate.gate_decision(0, sat, hostile, [], exits, loads, expected)
+
+        self.assertEqual(decide(rows(A="SUCCESS", B="FAILURE"), rows(A="SUCCESS", B="FAILURE")), (True, []))
+        self.assertEqual(decide(rows(A="FAILURE", B="FAILURE"), rows(A="FAILURE", B="FAILURE")),
+                         (False, ["pinned verdict broken in saturated: test.Plane.A expected SUCCESS, got FAILURE",
+                                  "pinned verdict broken in hostile: test.Plane.A expected SUCCESS, got FAILURE"]))
+        self.assertEqual(decide(rows(A="SUCCESS", B="SUCCESS"), rows(A="SUCCESS", B="SUCCESS")),
+                         (False, ["pinned verdict broken in saturated: test.Plane.B expected FAILURE, got SUCCESS",
+                                  "pinned verdict broken in hostile: test.Plane.B expected FAILURE, got SUCCESS"]))
+        # one profile only
+        self.assertEqual(decide(rows(A="SUCCESS", B="FAILURE"), rows(A="FAILURE", B="FAILURE")),
+                         (False, ["pinned verdict broken in hostile: test.Plane.A expected SUCCESS, got FAILURE"]))
+        # the pin decides, not a mix: flipping the pin makes the same rows fail
+        self.assertEqual(decide(rows(A="SUCCESS", B="FAILURE"), rows(A="SUCCESS", B="FAILURE"), {A: "FAILURE", B: "FAILURE"}),
+                         (False, ["pinned verdict broken in saturated: test.Plane.A expected FAILURE, got SUCCESS",
+                                  "pinned verdict broken in hostile: test.Plane.A expected FAILURE, got SUCCESS"]))
+        # an ERROR or LOST row is reported once, as that, not also as a broken pin
+        self.assertEqual(decide(rows(A="LOST", B="FAILURE"), rows(A="SUCCESS", B="FAILURE")),
+                         (False, ["LOST in saturated: test.Plane.A"]))
+        # the pins are required, like the exits and load problems
+        with self.assertRaises(TypeError):
+            gate.gate_decision(0, rows(A="SUCCESS"), rows(A="SUCCESS"), [], exits, loads)
 
     def test_run_and_deliver(self):
         # J7, J8: a run that exits 0 or 1 is delivered as it lands; exit 2 made no rows
@@ -136,6 +201,7 @@ class GateMainTest(unittest.TestCase):
         self.identities = {"ap-build-local": IDENTITY, "ap-build-hostile": IDENTITY}
         self.events, self.violations, self.run_rc, self.hostile_bin = [], [], {}, b"x"
         self.load_problems, self.raises, self.plant_cannot_fire = {}, {}, False
+        self.verdicts = {}      # test -> state, where a fake run differs from PINNED, in both profiles
         self.out, self.desk = tempfile.mkdtemp(dir=self.tmp), os.path.join(self.tmp, "desk")
 
     def wait_ready(self, api, timeout=120):
@@ -161,7 +227,8 @@ class GateMainTest(unittest.TestCase):
         rc = self.run_rc.get(profile, 0)
         if rc < 2:
             bin_data = self.hostile_bin if profile == "hostile" else b"x"
-            make_run(out, {t: ("SUCCESS", {"00000001.BIN": bin_data}, ID + "\n") for t in tests})
+            make_run(out, {t: (self.verdicts.get(t, PINNED.get(t, "SUCCESS")), {"00000001.BIN": bin_data}, ID + "\n")
+                           for t in tests})
             meta = json.loads(read(os.path.join(out, "run.json")))
             meta["finished_utc"] = "2026-12-16T00:00:00Z"
             if self.load_problems.get(profile, []) is not OMIT:
@@ -176,10 +243,10 @@ class GateMainTest(unittest.TestCase):
         self.events.append(("desktop", out, dest, lane))
         return len(SAMPLE), 0
 
-    def gate(self):
+    def gate(self, *extra):
         out, err = io.StringIO(), io.StringIO()
         argv = ["--commit", SHA, "--ref", "fcpm/x", "--out", self.out,
-                "--desk", os.path.join(self.desk, "gate-{profile}"), "--lane", "gate, {profile}"]
+                "--desk", os.path.join(self.desk, "gate-{profile}"), "--lane", "gate, {profile}", *extra]
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             rc = gate.main(argv)
         return rc, out.getvalue(), err.getvalue()
@@ -189,7 +256,7 @@ class GateMainTest(unittest.TestCase):
 
     def test_pass(self):
         rc, out, _ = self.gate()
-        self.assertEqual((rc, out.splitlines()[-1]), (0, "GATE: PASS"))
+        self.assertEqual((rc, out.splitlines()[-1]), (0, "GATE: PASS (verdicts pinned: 22 SUCCESS, 1 FAILURE)"))
         self.assertEqual(out.count("GATE:"), 1)
         sat, hos = os.path.join(self.out, "saturated"), os.path.join(self.out, "hostile")
         self.assertEqual(self.events, [
@@ -216,6 +283,47 @@ class GateMainTest(unittest.TestCase):
         with mock.patch.object(compare, "compare_runs", side_effect=ValueError("boom")):
             rc, out, _ = self.gate()
         self.assertEqual((rc, out.splitlines()[-1]), (1, "GATE: FAIL: cannot compare: identity mismatch"))
+
+    def test_pinned_verdicts(self):
+        # I2: both profiles agree (compare says SAME, 23/23), but a test's verdict is not the one the sample pins:
+        # the gate fails, naming the test, the profile and both verdicts, and still delivers both runs
+        cases = [
+            ("a pinned SUCCESS fails", {"test.Plane.MAVFTP": "FAILURE"},
+             ["pinned verdict broken in saturated: test.Plane.MAVFTP expected SUCCESS, got FAILURE",
+              "pinned verdict broken in hostile: test.Plane.MAVFTP expected SUCCESS, got FAILURE"]),
+            ("a pinned FAILURE passes", {"test.Plane.TakeoffTakeoff3": "SUCCESS"},
+             ["pinned verdict broken in saturated: test.Plane.TakeoffTakeoff3 expected FAILURE, got SUCCESS",
+              "pinned verdict broken in hostile: test.Plane.TakeoffTakeoff3 expected FAILURE, got SUCCESS"]),
+        ]
+        for name, verdicts, reasons in cases:
+            with self.subTest(name):
+                self.reset()
+                self.verdicts = verdicts
+                rc, out, _ = self.gate()
+                self.assertEqual((rc, out.splitlines()[-1]), (1, "GATE: FAIL: " + "; ".join(reasons)))
+                self.assertTrue(read(os.path.join(self.out, "compare.txt")).endswith("SUMMARY tests=23 same=23 different=0\n"))
+                self.assertEqual(self.kinds().count("desktop"), 2)
+        # --sample's file pins its own verdicts: the same runs pass when they match them and fail when they do not
+        path = os.path.join(self.tmp, "sample.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("test.Plane.GetCapabilities\tFAILURE\ntest.Plane.LTM\tSUCCESS\n")
+        self.reset()
+        self.verdicts = {"test.Plane.GetCapabilities": "FAILURE"}
+        rc, out, _ = self.gate("--sample", path)
+        self.assertEqual((rc, out.splitlines()[-1]), (0, "GATE: PASS (verdicts pinned: 1 SUCCESS, 1 FAILURE)"))
+        self.assertEqual(self.events[5][5], ["test.Plane.GetCapabilities", "test.Plane.LTM"])
+        self.reset()
+        rc, out, _ = self.gate("--sample", path)
+        self.assertEqual(rc, 1)
+        self.assertEqual(out.splitlines()[-1].count("pinned verdict broken"), 2)
+        self.assertIn("test.Plane.GetCapabilities expected FAILURE, got SUCCESS", out.splitlines()[-1])
+        # a sample without verdicts is refused before anything runs
+        self.reset()
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("test.Plane.GetCapabilities\n")
+        rc, out, err = self.gate("--sample", path)
+        self.assertEqual((rc, "GATE:" in out, "run" in self.kinds()), (2, False, False))
+        self.assertIn("test.Plane.GetCapabilities has no verdict", err)
 
     def test_cannot_run(self):
         # exit 2 and no GATE line: the hostile replica down, on another image or manifest (H40), a sample test missing
