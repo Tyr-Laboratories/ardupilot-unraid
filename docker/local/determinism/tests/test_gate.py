@@ -21,7 +21,7 @@ import compare
 import gate
 import proof
 import replica
-from tests.test_compare import ID, make_run
+from tests.test_compare import ID, IMG, make_run
 
 SAMPLE = ["test.Plane.GetCapabilities", "test.Plane.ThrottleFailsafe", "test.Plane.FRSkyD",
           "test.Plane.FRSkyPassThroughStatustext", "test.Plane.LTM", "test.Plane.MSP_DJI", "test.Plane.HIGH_LATENCY2",
@@ -104,8 +104,11 @@ class GateTest(unittest.TestCase):
         exits, loads = {"saturated": 0, "hostile": 0}, {"saturated": [], "hostile": []}
         self.assertEqual(gate.gate_decision(0, good, good, [], exits, loads, pinned), (True, []))
         self.assertEqual(gate.gate_decision(1, good, good, [], exits, loads, pinned), (False, ["verdicts or BINs differ"]))
+        # M3: the reason compare gave, never a guess; with none recorded, the reason says so
+        self.assertEqual(gate.gate_decision(2, good, good, [], exits, loads, pinned, "NOBIN test.Plane.A: no BIN"),
+                         (False, ["cannot compare: NOBIN test.Plane.A: no BIN"]))
         self.assertEqual(gate.gate_decision(2, good, good, [], exits, loads, pinned),
-                         (False, ["cannot compare: identity mismatch"]))
+                         (False, ["cannot compare: no reason recorded"]))
         self.assertEqual(gate.gate_decision(0, rows(A="ERROR", B="FAILURE"), good, [], exits, loads, pinned),
                          (False, ["ERROR in saturated: test.Plane.A"]))
         self.assertEqual(gate.gate_decision(0, good, rows(A="LOST", B="FAILURE"), [], exits, loads, pinned),
@@ -202,6 +205,7 @@ class GateMainTest(unittest.TestCase):
         self.events, self.violations, self.run_rc, self.hostile_bin = [], [], {}, b"x"
         self.load_problems, self.raises, self.plant_cannot_fire = {}, {}, False
         self.verdicts = {}      # test -> state, where a fake run differs from PINNED, in both profiles
+        self.images, self.no_bins, self.empty = {}, False, False    # a fake run's image per profile; no BINs; no rows
         self.out, self.desk = tempfile.mkdtemp(dir=self.tmp), os.path.join(self.tmp, "desk")
 
     def wait_ready(self, api, timeout=120):
@@ -226,9 +230,9 @@ class GateMainTest(unittest.TestCase):
             raise self.raises[profile]
         rc = self.run_rc.get(profile, 0)
         if rc < 2:
-            bin_data = self.hostile_bin if profile == "hostile" else b"x"
-            make_run(out, {t: (self.verdicts.get(t, PINNED.get(t, "SUCCESS")), {"00000001.BIN": bin_data}, ID + "\n")
-                           for t in tests})
+            bins = {} if self.no_bins else {"00000001.BIN": self.hostile_bin if profile == "hostile" else b"x"}
+            make_run(out, {t: (self.verdicts.get(t, PINNED.get(t, "SUCCESS")), bins, ID + "\n")
+                           for t in ([] if self.empty else tests)}, image_id=self.images.get(profile, IMG))
             meta = json.loads(read(os.path.join(out, "run.json")))
             meta["finished_utc"] = "2026-12-16T00:00:00Z"
             if self.load_problems.get(profile, []) is not OMIT:
@@ -278,11 +282,44 @@ class GateMainTest(unittest.TestCase):
         self.hostile_bin = b"y"
         rc, out, _ = self.gate()
         self.assertEqual((rc, out.splitlines()[-1]), (1, "GATE: FAIL: verdicts or BINs differ"))
-        # Task 31 ruling: a comparison that raises is "cannot compare"
+        # Task 31 ruling: a comparison that raises is "cannot compare", with its own reason (M3)
         self.reset()
         with mock.patch.object(compare, "compare_runs", side_effect=ValueError("boom")):
             rc, out, _ = self.gate()
-        self.assertEqual((rc, out.splitlines()[-1]), (1, "GATE: FAIL: cannot compare: identity mismatch"))
+        self.assertEqual((rc, out.splitlines()[-1]), (1, "GATE: FAIL: cannot compare: boom"))
+
+    def test_cannot_compare_reasons(self):
+        # M3: each way compare.py exits 2 reports its own reason on the FAIL line, from compare's rows or its error,
+        # not always "identity mismatch": the runs' image, a test with no BIN in either run, runs with no tests
+        def last(rc_expected=1):
+            rc, out, _ = self.gate()
+            self.assertEqual(rc, rc_expected)
+            return out.splitlines()[-1]
+
+        self.images = {"hostile": "sha256:" + "e" * 64}
+        line = last()
+        self.assertTrue(line.startswith("GATE: FAIL: cannot compare: IDENTITY image_id " + IMG + " != sha256:" + "e" * 64),
+                        line)
+        self.assertNotIn("identity mismatch", line)
+        self.reset()
+        self.no_bins = True
+        self.assertEqual(last(), "GATE: FAIL: cannot compare: NOBIN test.Plane.CPUFailsafe: no BIN in either run "
+                                 "(and 22 more rows like it; see compare.txt)")
+        self.reset()
+        self.empty = True
+        line = last()
+        self.assertTrue(line.startswith("GATE: FAIL: cannot compare: nothing to compare: no tests in "), line)
+        self.assertNotIn("identity mismatch", line)
+        # a run that cannot be read is no identity mismatch either
+        self.reset()
+        with mock.patch.object(compare, "compare_runs", side_effect=FileNotFoundError("run.json")):
+            self.assertEqual(last(), "GATE: FAIL: cannot compare: run.json")
+        # the report keeps the rows: compare.txt names every test that had no BIN
+        self.reset()
+        self.no_bins = True
+        last()
+        report = read(os.path.join(self.out, "compare.txt"))
+        self.assertEqual(report.count("\tNOBIN\t"), 23)
 
     def test_pinned_verdicts(self):
         # I2: both profiles agree (compare says SAME, 23/23), but a test's verdict is not the one the sample pins:

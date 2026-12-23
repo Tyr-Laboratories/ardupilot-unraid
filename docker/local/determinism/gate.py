@@ -22,6 +22,10 @@ gate.py --commit SHA --ref REF --out DIR [--sample FILE] [--desk DEST --lane TEX
     fire, a sample test missing at SHA, a failed update, a run that made no
     rows, DEST or TEXT not formatting, any other error, or a usage error.
 
+A comparison that cannot be made (compare.py's exit 2: IDENTITY, NOBIN, no
+tests, an unreadable run) fails with its own reason, from compare's rows or its
+error.
+
 FILE defaults to gate-sample.txt beside this script: one line per test, its
 full name, a TAB and the verdict the gate pins for it, SUCCESS or FAILURE
 (today every test but test.Plane.TakeoffTakeoff3 is pinned SUCCESS). The
@@ -94,8 +98,10 @@ def load_sample(path: str) -> tuple[list[str], dict[str, str]]:
 
 def gate_decision(compare_exit: int, sat: dict[str, proof.Row], hostile: dict[str, proof.Row],
                   violations: list[str], exits: dict[str, int],
-                  load_problems: dict[str, list[str]], pinned: dict[str, str]) -> tuple[bool, list[str]]:
-    '''(PASS, reasons): compare.py's exit; a run that exited 1 and each load
+                  load_problems: dict[str, list[str]], pinned: dict[str, str],
+                  compare_reason: str = "") -> tuple[bool, list[str]]:
+    '''(PASS, reasons): compare.py's exit, with compare_reason, why it exited 2
+    (_compare's); a run that exited 1 and each load
     problem a run recorded (A2 Important 1: its load was not as its profile
     says), both required for each profile (G1); every row that is not a
     verdict of SUCCESS or FAILURE in either run; every sample test whose
@@ -105,7 +111,7 @@ def gate_decision(compare_exit: int, sat: dict[str, proof.Row], hostile: dict[st
     if compare_exit == 1:
         reasons.append("verdicts or BINs differ")
     elif compare_exit != 0:
-        reasons.append("cannot compare: identity mismatch")
+        reasons.append(f"cannot compare: {compare_reason or 'no reason recorded'}")
     reasons += [f"the {profile} run exited 1" for profile in PROFILES if exits[profile] == 1]
     reasons += [f"load problem in {profile}: {problem}" for profile in PROFILES for problem in load_problems[profile]]
     for profile, rows in (("saturated", sat), ("hostile", hostile)):
@@ -155,22 +161,37 @@ def _prepare(commit, ref, sample):
             raise CannotRun(f"updating {p.api} to {ref} failed")
 
 
+def _cannot_compare(result):
+    '''Why compare.py exits 2 for result: its first IDENTITY or NOBIN row, and
+    how many more there are.'''
+    bad = [(test, kind, detail) for test, kind, detail in result.rows if kind in ("IDENTITY", "NOBIN")]
+    if not bad:
+        return ""
+    test, kind, detail = bad[0]
+    reason = f"{kind} {detail}" if test == "*" else f"{kind} {test}: {detail}"
+    return reason + (f" (and {len(bad) - 1} more rows like it; see compare.txt)" if len(bad) > 1 else "")
+
+
 def _compare(run_a, run_b, report):
-    '''compare.py's exit for the two runs (2 for any error, Task 31 ruling);
-    the rows and summary go to report, the summary to stdout.'''
+    '''(compare.py's exit for the two runs, why it is 2 if it is; 2 for any
+    error, Task 31 ruling). The rows and summary go to report, the summary to
+    stdout.'''
+    reason = ""
     try:
         result = compare.compare_runs(run_a, run_b)
     except Exception as e:
-        text, code = f"cannot compare: {e}\n", 2
+        text, code, reason = f"cannot compare: {e}\n", 2, str(e)
     else:
         same = sum(1 for _, kind, _ in result.rows if kind == "SAME")
         text = "".join("\t".join(row) + "\n" for row in result.rows)
         text += f"SUMMARY tests={len(result.rows)} same={same} different={len(result.rows) - same}\n"
         code = result.exit_code
+        if code == 2:
+            reason = _cannot_compare(result)
     with open(report, "w", encoding="utf-8") as f:
         f.write(text)
     print(text.splitlines()[-1])
-    return code
+    return code, reason
 
 
 def _violations(run):
@@ -221,11 +242,11 @@ def main(argv=None):
                                              run_profile=proof.run_profile, desktop=proof.desktop)
             if exits[profile] not in (0, 1):
                 raise CannotRun(f"the {profile} run exited {exits[profile]} and made no rows")
-        compare_exit = _compare(runs["saturated"], runs["hostile"], os.path.join(args.out, "compare.txt"))
+        compare_exit, compare_reason = _compare(runs["saturated"], runs["hostile"], os.path.join(args.out, "compare.txt"))
         ok, reasons = gate_decision(compare_exit, proof.read_verdicts(runs["saturated"]),
                                     proof.read_verdicts(runs["hostile"]), _violations(runs["hostile"]), exits=exits,
                                     load_problems={profile: _load_problems(run) for profile, run in runs.items()},
-                                    pinned=pinned)
+                                    pinned=pinned, compare_reason=compare_reason)
     except Exception as e:     # minor 1: the gate cannot run; one line, never a traceback
         reason = str(e) if isinstance(e, (CannotRun, proof.Refused)) else f"{type(e).__name__}: {e}"
         print("gate.py: " + " ".join(reason.split()), file=sys.stderr)

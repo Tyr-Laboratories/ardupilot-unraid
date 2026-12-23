@@ -566,9 +566,10 @@ the two runs and prints `GATE: PASS (verdicts pinned: <n> SUCCESS, <m> FAILURE)`
 (exit 0) or `GATE: FAIL: <reason>; ...` (exit 1); it exits 2, with one line on
 stderr, when it cannot run (DEST or TEXT that does not format, a sample that
 does not load, or any error). Besides a comparison that differs or cannot be
-made, an ERROR or LOST row and a plant violation, a FAIL reason is a run that
-exited 1 (it is still delivered) and any load problem a run recorded; a
-missing plant or load record counts too.
+made (the FAIL line gives compare's own reason: `IDENTITY`, `NOBIN`, no tests
+or an unreadable run), an ERROR or LOST row and a plant violation, a FAIL
+reason is a run that exited 1 (it is still delivered) and any load problem a
+run recorded; a missing plant or load record counts too.
 
 **Verdicts are pinned.** Each line of `gate-sample.txt` is a full test name, a
 TAB and the verdict the gate expects for it, `SUCCESS` or `FAILURE`: today 22
