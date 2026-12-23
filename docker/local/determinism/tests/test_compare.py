@@ -16,6 +16,7 @@ import signal
 import struct
 import tempfile
 import unittest
+from unittest import mock
 
 import compare
 import dfraw
@@ -271,6 +272,31 @@ class CompareTest(unittest.TestCase):
             self.assertRegex(err.getvalue(), r"\Acompare\.py: [^\n]* itself: [^\n]*\n\Z")
         with self.assertRaises(ValueError):
             compare.compare_runs(run, link)
+
+    def test_same_run_by_another_spelling(self):
+        # M6 (carried 141): realpath does not fold case on APFS, so "RunDir" and "rundir" are one directory that
+        # realpath tells apart, and compared with itself a run is always SAME. The check is samefile's, as
+        # classify._same_dir's is: the case variant is refused on this host's own filesystem, and a spelling that
+        # realpath cannot see through is refused whatever the filesystem
+        run = os.path.join(self.tmp, "RunDir")
+        make_run(run, base())
+        variant = os.path.join(self.tmp, "rundir")
+        self.assertTrue(os.path.samefile(run, variant) and os.path.realpath(run) != os.path.realpath(variant),
+                        "this test needs a case-insensitive filesystem, as APFS is by default")
+        spellings = [(run, variant), (variant, run), (run, run + os.sep)]
+        for argv in ([a, b] for a, b in spellings):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = compare.main(argv)
+            self.assertEqual((rc, out.getvalue()), (2, ""), argv)
+            self.assertRegex(err.getvalue(), r"\Acompare\.py: [^\n]* itself: [^\n]*\n\Z")
+        with mock.patch.object(os.path, "realpath", side_effect=lambda path: path):
+            with self.assertRaisesRegex(ValueError, "itself"):
+                compare.compare_runs(run, run + os.sep)
+        # two directories that merely look alike are still compared
+        other = os.path.join(self.tmp, "RunDir2")
+        make_run(other, base())
+        self.assertEqual(compare.compare_runs(run, other).exit_code, 0)
 
 
 if __name__ == "__main__":
