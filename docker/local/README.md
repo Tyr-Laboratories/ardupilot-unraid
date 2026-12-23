@@ -15,13 +15,13 @@ docker logs -f ap-build-local        # first start seeds the repo (offline)
 
 | | bundled (server) | local replica |
 |---|---|---|
-| Base image | `ardupilot/ardupilot-dev-chibios:v0.1.5` (x86-64 only) | `ubuntu:22.04` by digest, linux/arm64 only, every apt and pip package pinned (same gcc 11.4 / Python 3.10 / glibc 2.35) |
-| Services | Caddy, CustomBuild + Redis, admin UI, autotest, Tailscale, Cloudflare | autotest only, on port 8000 |
+| Base image | `ardupilot/ardupilot-dev-chibios:v0.1.5` by digest (x86-64 only), every pip package pinned | `ubuntu:22.04` by digest, linux/arm64 only, every apt and pip package pinned (same gcc 11.4 / Python 3.10 / glibc 2.35) |
+| Services | Caddy, CustomBuild + Redis, admin UI, autotest, Tailscale sidecar | autotest only, on port 8000 |
 | Fork access | `tyr-laboratories` over SSH with the server's deploy key | `tyr-laboratories` = the local checkout, mounted read-only at `/host/extpos` |
-| Repo seed | clone of upstream from GitHub | offline clone of the local checkout; `origin` still = upstream ArduPilot |
-| Submodules | GitHub | the local checkout's module stores first, GitHub for the rest |
+| Repo seed | entrypoint: upstream from GitHub, plus the fork over SSH, checked out at its default branch | offline clone of the local checkout; `origin` still = upstream ArduPilot |
+| Submodules | GitHub; the two jack7169 ones from the Tyr Laboratories forks | the local checkout's module stores first, GitHub for the rest |
 | SITL slots | `MAX_SITL_INSTANCES=250` | `MAX_SITL_INSTANCES=19` (override in the environment): 16 usable, as `BANNED_SITL_SLOTS` in `docker/autotest/app.py` bans slots 0, 8 and 9 |
-| Board ID | container hostname | fixed `/etc/machine-id` |
+| Board ID | fixed `/etc/machine-id` (the same) | fixed `/etc/machine-id` |
 
 RT-150: the image maps the two submodule URLs that old fork commits still point
 at the jack7169 account (mavlink, DroneCAN/DSDL) to the local module stores, and

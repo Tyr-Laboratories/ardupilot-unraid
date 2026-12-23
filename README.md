@@ -1,18 +1,19 @@
 # ArduPilot Firmware Webtools
 
-Self-hosted ArduPilot custom firmware builder and SITL autotest runner on Unraid. Public access at [jforbes.us](https://jforbes.us) via Cloudflare Tunnel with shared-password authentication.
+Self-hosted ArduPilot custom firmware builder and SITL autotest runner on Unraid. Reachable on the LAN (`http://192.168.0.45:8000`) and over Tailscale (`http://ap-build:8000`); nothing is exposed publicly.
 
 ## Architecture
 
-All services run inside a single Docker container (`ardupilot-bundled`) managed by supervisord. Cloudflare Tunnel runs as a sidecar container for public ingress.
+All services run inside a single Docker container (`ardupilot-bundled`) managed by supervisord. A Tailscale sidecar shares its network to put it on the tailnet as `ap-build`.
 
 ```
                          ┌──────────────────────┐
-     Internet ──────────▶│  Cloudflare Tunnel   │
-                         │  (Zero Trust Auth)   │
+     Tailnet ───────────▶│  Tailscale sidecar   │
+     (ap-build:8000)     │  (userspace, shares  │
+                         │  the container's net)│
                          └──────────┬───────────┘
                                     │
-     LAN ───────────────────────────┤
+     LAN (:8000) ───────────────────┤
                                     │
     ┌───────────────────────────────▼───────────────────────────────┐
     │  ardupilot-bundled (supervisord)                              │
@@ -38,7 +39,7 @@ All services run inside a single Docker container (`ardupilot-bundled`) managed 
     └───────────────────────────────────────────────────────────────┘
 ```
 
-A Cloudflare Worker (`cloudflare/worker/`) sits at the edge and gates public access behind a shared password. LAN and Tailscale access bypass the Worker entirely.
+Neither path asks for authentication. `cloudflare/worker/` holds the retired public-access Worker, which nothing deploys.
 
 ### Services (inside single container)
 
@@ -51,7 +52,7 @@ A Cloudflare Worker (`cloudflare/worker/`) sits at the edge and gates public acc
 | **Admin** | 8090 | Remotes management, status dashboard, docs, results viewer |
 | **Autotest** | 8091 | SITL test execution with concurrent instance pool |
 
-The **Cloudflare Tunnel** (`ardupilot-cloudflared`) runs as a separate sidecar container for public ingress. A **Cloudflare Worker** handles password authentication at the edge.
+The **Tailscale sidecar** (`ardupilot-tailscale`) runs as a separate container in the bundled container's network namespace, in userspace mode, so tailnet clients reach Caddy at `http://ap-build:8000`.
 
 ### URL Routing (Caddyfile)
 
@@ -109,7 +110,7 @@ A full-featured command-line interface for builds, tests, git management, and ba
 
 ```bash
 # Download from the server
-curl -o ap-build https://jforbes.us/cli/ap-build && chmod +x ap-build
+curl -o ap-build http://ap-build:8000/cli/ap-build && chmod +x ap-build
 sudo mv ap-build /usr/local/bin/
 
 # Or use directly from this repo
@@ -122,29 +123,10 @@ Requires `curl` and `jq`.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `AP_BUILD_URL` | `http://100.99.196.120:8000` | Server base URL |
-| `AP_AUTH_PASSWORD` | — | Password for auto-login (skips interactive prompt) |
+| `AP_BUILD_URL` | `http://ap-build:8000` | Server base URL (Tailscale MagicDNS); on the LAN, `http://192.168.0.45:8000` |
 
-For public access: `AP_BUILD_URL=https://jforbes.us` (requires `ap-build login` first)
-
-#### Authentication (public URL only)
-
-When using `https://jforbes.us`, you must authenticate first:
-
-```bash
-export AP_BUILD_URL=https://jforbes.us
-ap-build login          # Enter password when prompted (session lasts 24h)
-ap-build list vehicles  # Now works
-```
-
-Alternatively, set `AP_AUTH_PASSWORD` to skip the prompt:
-```bash
-export AP_BUILD_URL=https://jforbes.us
-export AP_AUTH_PASSWORD=<password>
-ap-build list vehicles  # Auth header sent automatically
-```
-
-LAN/Tailscale access requires no authentication.
+Neither URL requires authentication. (`ap-build login`, `killswitch` and
+`AP_AUTH_PASSWORD` served the retired public URL.)
 
 ### Build Commands
 
@@ -205,7 +187,7 @@ Do **not** mix vehicles in a single batch — a batch with vehicle `Plane` only 
 
 The `--remote` and `--ref` flags reference the **server's** git remotes, not your local repo:
 
-- `--remote origin` = upstream ArduPilot (`https://github.com/ardupilot/ardupilot.git`)
+- `--remote origin` = upstream ArduPilot (`https://github.com/ArduPilot/ardupilot.git`; read-only, for stock control runs)
 - `--remote tyr-laboratories` = the Tyr Laboratories fork (`git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git`; private, deploy key)
 
 If a branch only exists on a fork, you **must** specify `--remote <fork-name>`. Using `--remote origin` (the default) for a fork branch will fail with "couldn't find remote ref".
@@ -288,10 +270,12 @@ ap-build git add-remote myremote https://github.com/user/ardupilot.git
 ap-build git update --remote tyr-laboratories --ref feature/extpos-kalman-fusion
 ```
 
-The server starts with only `origin` (upstream ArduPilot). To test branches from forks, add the fork as a remote first:
+The server starts with two remotes, both set up by the container's entrypoint:
+`origin` (upstream ArduPilot, read-only) and `tyr-laboratories` (the fork, over
+SSH with the server's read-only deploy key). Fetch before pinning a commit:
 
 ```bash
-ap-build git add-remote tyr-laboratories git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git
+ap-build git update --remote tyr-laboratories --ref feature/extpos-kalman-fusion-4.7
 ```
 
 ### Example Workflow
@@ -381,7 +365,7 @@ ap-build batch summary batch-20260316-...
 | `POST` | `/autotest/api/git/add-remote` | Add remote |
 | `POST` | `/autotest/api/git/update` | Fetch and checkout |
 
-Interactive API docs: [`/autotest/api/docs`](https://jforbes.us/autotest/api/docs) (Swagger UI)
+Interactive API docs: `/autotest/api/docs` on the server, e.g. `http://ap-build:8000/autotest/api/docs` (Swagger UI)
 
 ### API Discovery
 
@@ -391,10 +375,11 @@ Interactive API docs: [`/autotest/api/docs`](https://jforbes.us/autotest/api/doc
 
 ### Concurrency
 
-- **50 concurrent SITL instances** via instance pool with unique port offsets
+- **`MAX_SITL_INSTANCES` slots (250 by default)** in an instance pool with unique port offsets; slots whose ports would collide with the container's own services are never used (`BANNED_SITL_SLOTS` in `docker/autotest/app.py`)
 - Each instance gets ports at `base + instance_num * 10` to avoid collisions
 - The autotest framework is patched at runtime to match the port offsets
-- All tests run with `--speedup -1` (unlimited speed) — SITL wall-clock sync is fully disabled so tests are deterministic regardless of CPU contention from parallel instances
+- Tests run in lockstep (`SIM_LOCKSTEP=1`, `SIM_DETERMINISTIC=1`, `--speedup 100`), so results do not depend on CPU contention from parallel instances
+- Each test runs in its own session and process group, and its processes are killed when it ends, so nothing a test kills or leaves behind reaches the service
 
 ### Caching
 
@@ -428,35 +413,37 @@ After each test, logs are collected to `/results/{test_id}/`:
 
 ## Access Control
 
-Public access at `https://jforbes.us` is gated by a Cloudflare Worker (`cloudflare/worker/`):
+The server has no public ingress. It is reachable two ways, neither of which
+asks for authentication:
 
-- **Authentication**: Shared password via login page (browser) or `X-Auth-Password` header (API)
-- **Sessions**: HMAC-signed cookie, 24-hour expiry
-- **Killswitch**: `ap-build killswitch on|off` to instantly block all public access
-- **LAN/Tailscale bypass**: Direct access to `http://<server-ip>:8000` requires no auth
-- **Bot protection**: Cloudflare's standard DDoS/WAF/bot filtering remains active
-
-### Killswitch
-
-Instantly block all public access while keeping LAN/Tailscale working:
-
-```bash
-ap-build killswitch on   # Block public access (503 "Site Offline")
-ap-build killswitch off  # Restore public access
-```
+- **LAN**: `http://192.168.0.45:8000` (the published port 8000)
+- **Tailscale**: `http://ap-build:8000`, through the `ardupilot-tailscale` sidecar once it is authenticated
 
 ## Deployment
 
 ### Bundled Container (Recommended)
 
-The bundled deployment runs all services in a single container managed by supervisord. Cloudflare Tunnel runs as a sidecar.
+The bundled deployment runs all services in a single container managed by
+supervisord (`docker/bundled/`). Compose project `ap-build`, image
+`ap-build-bundled:latest`, container `ardupilot-bundled`; the Tailscale sidecar
+is `ardupilot-tailscale`. Always name the service in `docker-compose` commands:
+a bare `up -d` would also start the sidecar.
+
+The image is pinned: the base `ardupilot/ardupilot-dev-chibios:v0.1.5` by
+digest, and every pip package under `/usr/local` in
+`docker/bundled/requirements.txt`. It gives the autotest service what the local
+replica (`docker/local/`) gives it: the same pip versions, root's
+`/etc/ardupilot/gitconfig` (RT-150's URL rewrites, checked at every start), the
+clean environment for the repository's code, overlay mounts and a fixed
+`/etc/machine-id`. At build time it writes `/etc/ardupilot/image-manifest.txt`
+(dpkg and pip versions, toolchain sha256s).
 
 #### Prerequisites
 
 - Docker host with `docker-compose`
 - 24+ CPU cores recommended (SITL tests are CPU-intensive)
 - 16GB+ RAM minimum
-- Cloudflare account with a domain (for public access)
+- The read-only deploy key for `Tyr-Laboratories/ardupilot-starnav-extpos`
 
 #### Directory Structure on Server
 
@@ -466,106 +453,122 @@ The bundled deployment runs all services in a single container managed by superv
 │   ├── docker/bundled/               # Bundled deployment
 │   │   ├── Dockerfile
 │   │   ├── docker-compose.yml
-│   │   ├── .env
+│   │   ├── requirements.txt          # pip pins
+│   │   ├── .env                      # CBS_REMOTES_RELOAD_TOKEN etc. (never committed)
 │   │   └── config/
 │   │       ├── supervisord.conf
 │   │       ├── Caddyfile
-│   │       ├── config.yaml
+│   │       ├── remotes.json          # CustomBuild's first remotes.json
 │   │       └── entrypoint.sh
 │   ├── docker/admin/                 # Admin service source
 │   ├── docker/autotest/              # Autotest service source
 │   ├── docker/templates/             # Custom HTML templates
 │   └── custombuild/                  # CustomBuild submodule
-├── bundled-data/                     # Data volume
-│   ├── custombuild-base/             # Build configs, remotes.json, artifacts
-│   ├── autotest-workdir/             # Git repos and worktrees
-│   └── autotest-results/             # Test output
-└── buildlogs/                        # Shared build/test logs
+├── secrets/ssh/                      # Deploy key: id_ed25519, id_ed25519.pub, known_hosts
+│                                     # (owner 999:999, dir 0700, key 0600)
+└── buildlogs/                        # Shared build/test logs (bind mount)
 ```
+
+Everything else lives in Docker volumes (`ap-build_shared-ardupilot`,
+`ap-build_autotest-workdir`, `ap-build_custombuild-base`, ...).
 
 #### Initial Setup
 
 ```bash
 # 1. Clone this repo with submodules
-ssh root@carthagenas.local
+ssh root@192.168.0.45
 cd /mnt/user/appdata/ardupilot
-git clone git@github.com:Tyr-Laboratories/ardupilot-unraid.git servers-repo
-cd servers-repo
-git submodule update --init custombuild
+git clone --recurse-submodules https://github.com/Tyr-Laboratories/ardupilot-unraid.git servers-repo
 
-# 2. Create data directories
-mkdir -p /mnt/user/appdata/ardupilot/bundled-data/{custombuild-base/configs,autotest-workdir,autotest-results}
-mkdir -p /mnt/user/appdata/ardupilot/buildlogs
+# 2. Deploy key and log directory
+mkdir -p /mnt/user/appdata/ardupilot/secrets/ssh /mnt/user/appdata/ardupilot/buildlogs
+# copy id_ed25519, id_ed25519.pub and known_hosts into secrets/ssh, then:
+chown -R 999:999 /mnt/user/appdata/ardupilot/secrets/ssh
+chmod 0700 /mnt/user/appdata/ardupilot/secrets/ssh
+chmod 0600 /mnt/user/appdata/ardupilot/secrets/ssh/id_ed25519
 
 # 3. Configure environment
-cd docker/bundled
+cd servers-repo/docker/bundled
 cp .env.example .env
-# Edit .env with your Cloudflare tunnel token and paths
+# set CBS_REMOTES_RELOAD_TOKEN to a random value: openssl rand -hex 32
 
-# 4. Build and start
-docker-compose up -d --build
+# 4. Build and start the server (named service only)
+docker-compose up -d --build ardupilot
+docker logs -f ardupilot-bundled      # first start seeds the repositories (several minutes)
 
-# 5. Verify (wait ~30s for initial startup)
-curl http://localhost:8000/status
+# 5. Verify
+curl http://localhost:8000/autotest/api/status   # repo_exists: true
+
+# 6. Tailscale (once): start the sidecar by name and open the login URL it prints
+docker-compose up -d tailscale
+docker logs ardupilot-tailscale
 ```
+
+On first start the entrypoint seeds, from GitHub, the golden repo
+(`/data/shared-ardupilot`, shared by the autotest service and CustomBuild's
+builder), CustomBuild's repository and its `remotes.json`, each with the same
+two remotes: `origin` (upstream ArduPilot) and `tyr-laboratories` (the fork,
+over SSH with the deploy key, `core.sshCommand` in `/etc/ardupilot/gitconfig`).
+The golden repo is checked out at the fork's default branch with its
+submodules. Pushes to GitHub go to a dead path; the server only fetches.
+RT-150: the two submodules the fork's `.gitmodules` still points at the
+jack7169 account (mavlink, DroneCAN/DSDL) resolve to `Tyr-Laboratories/mavlink`
+and `Tyr-Laboratories/DSDL`, and every other jack7169 URL goes to a dead path.
 
 #### Environment Variables (`.env`)
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `CLOUDFLARE_TUNNEL_TOKEN` | Yes (for public access) | — | Cloudflare Tunnel token |
+| `CBS_REMOTES_RELOAD_TOKEN` | Yes | — | Random bearer token the admin UI uses to make CustomBuild reload `remotes.json` |
 | `CBS_LOG_LEVEL` | No | `INFO` | Log level |
 | `CBS_BUILD_TIMEOUT_SEC` | No | `900` | Build timeout in seconds |
-| `CBS_REMOTES_RELOAD_TOKEN` | No | — | Token for triggering CustomBuild reload |
-| `DATA_DIR` | No | `/mnt/user/appdata/ardupilot/bundled-data` | Data volume host path |
 | `BUILDLOGS_DIR` | No | `/mnt/user/appdata/ardupilot/buildlogs` | Build logs host path |
+| `SECRETS_DIR` | No | `/mnt/user/appdata/ardupilot/secrets` | Holds `ssh/`, the deploy key, mounted read-only at `/data/ssh` |
+| `MAX_SITL_INSTANCES` | No | `250` | SITL slots, before the banned ones are taken out |
 
 #### Updating
 
 ```bash
-ssh root@carthagenas.local
+ssh root@192.168.0.45
 cd /mnt/user/appdata/ardupilot/servers-repo
 
 # Pull latest code
 git pull
-git submodule update
+git submodule update --init
 
-# Rebuild and restart
+# Rebuild and restart the server (named service only)
 cd docker/bundled
-docker-compose up -d --build
+docker-compose up -d --build ardupilot
+```
+
+Image identity (the image ID and the manifest's sha256):
+
+```bash
+docker inspect -f '{{.Image}}' ardupilot-bundled
+docker exec ardupilot-bundled sha256sum /etc/ardupilot/image-manifest.txt
 ```
 
 #### Recovery After Backup Restore
 
 When Docker volumes are lost (server restore, volume wipe, etc.), the container starts fresh:
 
-1. **Docker image** must be rebuilt (`docker build` + `docker-compose up -d`)
-2. **ArduPilot repos** auto-clone on startup (~10-15 min with submodules) — wait for `repo_exists: true` in `/autotest/api/status`
-3. **Git remotes** reset to only `origin` (upstream ArduPilot) — re-add fork remotes:
-   ```bash
-   ap-build git add-remote tyr-laboratories git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git
-   ```
+1. **Docker image** must be rebuilt (`docker-compose up -d --build ardupilot`)
+2. **Repositories and remotes** are re-seeded by the entrypoint on first start (several minutes) — wait for `repo_exists: true` in `/autotest/api/status`. `origin` and `tyr-laboratories` come back by themselves
+3. **Deploy key** must be in `SECRETS_DIR/ssh` (on the array, not in a volume); without it the entrypoint refuses to seed
 4. **Build caches** are empty — first build per vehicle takes ~30s
 5. **Buildlogs** on bind mount (`/mnt/user/appdata/ardupilot/buildlogs`) survive if the array was backed up
-6. **SSH key to GitHub** on the server may be missing — generate a new one and add it to GitHub:
-   ```bash
-   ssh root@<server-ip>
-   ssh-keygen -t ed25519 -C 'carthagenas-unraid' -f ~/.ssh/id_ed25519 -N ''
-   cat ~/.ssh/id_ed25519.pub  # Add to GitHub Settings > SSH Keys
-   ssh-keyscan github.com >> ~/.ssh/known_hosts
-   ```
+6. **Tailscale** state is in the `ap-build_tailscale-state` volume; if it is lost, authenticate the sidecar again
 
 Post-restore smoke test:
 ```bash
 # 1. Verify API is up
-curl http://<server-ip>:8000/autotest/api/status
+curl http://192.168.0.45:8000/autotest/api/status
 # Wait until repo_exists: true
 
-# 2. Re-add fork remote
-ap-build git add-remote tyr-laboratories git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git
-
-# 3. Run a smoke test
-ap-build test submit Plane test.Plane.ThrottleFailsafe
+# 2. Fetch the fork, then run a smoke test pinned to an authorized commit
+ap-build git update --remote tyr-laboratories --ref <authorized-ref>
+ap-build test submit Plane test.Plane.ThrottleFailsafe \
+    --remote tyr-laboratories --ref <authorized-ref> --commit <authorized-full-sha>
 ```
 
 #### Monitoring

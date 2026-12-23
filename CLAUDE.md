@@ -2,11 +2,11 @@
 
 ## Project Overview
 
-Self-hosted ArduPilot custom firmware builder and SITL autotest runner. All services run inside a Docker container (`ardupilot-bundled`) on an Unraid server. Public access via Cloudflare Tunnel at `https://jforbes.us`.
+Self-hosted ArduPilot custom firmware builder and SITL autotest runner. All services run inside a Docker container (`ardupilot-bundled`) on an Unraid server, reachable on the LAN and over Tailscale only; nothing is exposed publicly.
 
 ## Critical: `ap-build` is a REST API Client
 
-**`ap-build` is a CLI that sends HTTP requests to the remote server.** It is NOT a local tool. Every command hits `$AP_BUILD_URL` (default: `http://100.99.196.120:8000`). The server has its own ArduPilot git repo inside the Docker container with its own remotes — completely separate from any local git state.
+**`ap-build` is a CLI that sends HTTP requests to the remote server.** It is NOT a local tool. Every command hits `$AP_BUILD_URL` (default: `http://ap-build:8000`, the Tailscale MagicDNS name; on the LAN, `http://192.168.0.45:8000`). The server has its own ArduPilot git repo inside the Docker container with its own remotes — completely separate from any local git state.
 
 - `ap-build git remotes` queries the **server's** git repo, not local
 - `ap-build git add-remote` adds a remote to the **server's** git repo
@@ -52,7 +52,7 @@ Do NOT mix vehicles in a single batch — a batch with `vehicle: "Plane"` will o
 
 The `--remote` and `--ref` flags tell the server which git remote and branch/tag to fetch and build from **in the server's git repo**:
 
-- `--remote origin` = upstream ArduPilot (`https://github.com/ardupilot/ardupilot.git`)
+- `--remote origin` = upstream ArduPilot (`https://github.com/ArduPilot/ardupilot.git`; read-only, for stock control runs)
 - `--remote tyr-laboratories` = the Tyr Laboratories fork (`git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git`; private, fetched with the server's deploy key)
 - `--ref master` = the master branch on the specified remote
 - `--ref feature/vtol-yaw-alignment` = a feature branch (must exist on the specified remote)
@@ -68,42 +68,56 @@ boundary.
 
 ## Git Remote Management (Server)
 
-The server starts with only `origin` (upstream ArduPilot). To test branches from forks, you must add the fork as a remote:
+The server's repositories have exactly two remotes, set up by the container's
+entrypoint (`docker/bundled/config/entrypoint.sh`) and re-asserted on every start:
+
+- `origin`: upstream ArduPilot, read-only (pushes go to a dead path)
+- `tyr-laboratories`: `git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git`, over SSH with the server's read-only deploy key
+
+The same two are CustomBuild's (its repository and `remotes.json`). Fetch before
+pinning a commit; the API field is `remote_name` (a `remote` field is ignored):
 
 ```bash
 # Check current server remotes
 ap-build git remotes
 
-# Add the Tyr Laboratories fork (private; SSH via the server's deploy key)
-ap-build git add-remote tyr-laboratories git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git
+# Fetch the fork's branch
+curl -s -X POST http://ap-build:8000/autotest/api/git/update \
+  -H 'Content-Type: application/json' \
+  -d '{"remote_name":"tyr-laboratories","ref":"feature/extpos-kalman-fusion-4.7"}'
 
 # Verify branches are available
 ap-build git branches --remote tyr-laboratories
 ```
 
+RT-150: nothing is fetched from the jack7169 account. The two submodules the
+fork's `.gitmodules` still points there (mavlink, DroneCAN/DSDL) resolve to
+`Tyr-Laboratories/mavlink` and `Tyr-Laboratories/DSDL` (root-owned
+`/etc/ardupilot/gitconfig` in the image); every other jack7169 URL goes to a
+dead path.
+
 ### After Server Restore / Rebuild
 
 When Docker volumes are wiped (server restore, rebuild, etc.), the server starts fresh:
-- The ArduPilot repo auto-clones on startup (takes ~10-15 min with submodules)
-- **All git remotes except `origin` are gone** — you must re-add them via `ap-build git add-remote`
+- On first start the entrypoint seeds the repositories from GitHub (a few minutes) before any service starts
+- `origin` and `tyr-laboratories` come back by themselves; the deploy key must be in `/mnt/user/appdata/ardupilot/secrets/ssh` or the entrypoint refuses to seed
 - Build caches are empty — first build per vehicle will be slow (~30s compile)
 - Test results from before the wipe are gone (except buildlogs on bind mount)
 
 Standard post-restore checklist:
-1. Wait for container startup: `curl http://100.99.196.120:8000/autotest/api/status` until `repo_exists: true`
-2. Read server remotes with `ap-build git remotes`. Restore the fork remote if absent: `ap-build git add-remote tyr-laboratories git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git`.
-3. Confirm that remote's URL, selected ref and exact commit against the authorized handoff before submitting.
+1. Wait for container startup: `curl http://ap-build:8000/autotest/api/status` until `repo_exists: true`
+2. Read server remotes with `ap-build git remotes`: `origin` and `tyr-laboratories` only.
+3. Fetch and confirm that remote's URL, selected ref and exact commit against the authorized handoff before submitting.
 4. Submit the smoke test with explicit source selection: `ap-build test submit Plane test.Plane.ThrottleFailsafe --remote <verified-server-remote> --ref <authorized-ref> --commit <authorized-full-sha>`.
 
 ## Server Access
 
 | Method | URL |
 |--------|-----|
-| LAN | `http://192.168.50.45:8000` |
-| Tailscale | `http://100.99.196.120:8000` |
-| Public | `https://jforbes.us` (Cloudflare Zero Trust) |
+| Tailscale | `http://ap-build:8000` (MagicDNS, through the `ardupilot-tailscale` sidecar once it is authenticated) |
+| LAN | `http://192.168.0.45:8000` |
 
-SSH: `ssh root@100.99.196.120` (via Tailscale) or `ssh root@192.168.50.45` (LAN)
+There is no public URL. SSH: `ssh root@192.168.0.45` (LAN).
 
 ## Server Paths (on Unraid host)
 
@@ -111,7 +125,9 @@ SSH: `ssh root@100.99.196.120` (via Tailscale) or `ssh root@192.168.50.45` (LAN)
 |------|---------|
 | `/mnt/user/appdata/ardupilot/servers-repo/` | This repo |
 | `/mnt/user/appdata/ardupilot/servers-repo/docker/bundled/` | Compose file + Dockerfile |
-| `/mnt/user/appdata/ardupilot/servers-repo/docker/bundled/.env` | Secrets (tunnel token, etc.) |
+| `/mnt/user/appdata/ardupilot/servers-repo/docker/bundled/.env` | `CBS_REMOTES_RELOAD_TOKEN` etc. (never committed) |
+| `/mnt/user/appdata/ardupilot/secrets/ssh/` | Deploy key for `tyr-laboratories`, mounted read-only at `/data/ssh` |
+| `/mnt/user/appdata/ardupilot/buildlogs/` | Build/test logs (bind mount) |
 
 ## Batch API (Direct curl)
 
@@ -119,7 +135,7 @@ When using the API directly (without `ap-build`), the batch endpoint is:
 
 ```bash
 # Submit tests
-curl -X POST http://100.99.196.120:8000/autotest/api/tests/batch \
+curl -X POST http://ap-build:8000/autotest/api/tests/batch \
   -H "Content-Type: application/json" \
   -d '{
     "vehicle": "QuadPlane",
@@ -129,19 +145,24 @@ curl -X POST http://100.99.196.120:8000/autotest/api/tests/batch \
   }'
 
 # Check status
-curl http://100.99.196.120:8000/autotest/api/tests/<test_id>
+curl http://ap-build:8000/autotest/api/tests/<test_id>
 
 # Check batch
-curl http://100.99.196.120:8000/autotest/api/batches/<batch_id>
+curl http://ap-build:8000/autotest/api/batches/<batch_id>
 ```
 
 ## Build and Deploy
 
+Compose project `ap-build`; always name the service (a bare `up -d` would also
+start the Tailscale sidecar):
+
 ```bash
-ssh root@100.99.196.120
+ssh root@192.168.0.45
 cd /mnt/user/appdata/ardupilot/servers-repo
 git pull
 git submodule update --init
-docker build -f docker/bundled/Dockerfile -t bundled-ardupilot .
-cd docker/bundled && docker-compose up -d
+cd docker/bundled && docker-compose up -d --build ardupilot
 ```
+
+Image identity: `docker inspect -f '{{.Image}}' ardupilot-bundled` and
+`docker exec ardupilot-bundled sha256sum /etc/ardupilot/image-manifest.txt`.

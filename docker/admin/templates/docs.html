@@ -112,10 +112,9 @@
         <table class="table table-bordered">
             <thead><tr><th>Variable</th><th>Default</th><th>Description</th></tr></thead>
             <tbody>
-                <tr><td><code>AP_BUILD_API</code></td><td><code>http://carthagenas.local:8000/api/v1</code></td><td>API base URL</td></tr>
+                <tr><td><code>AP_BUILD_URL</code></td><td><code>http://ap-build:8000</code></td><td>Server base URL (Tailscale); on the LAN, <code>http://192.168.0.45:8000</code></td></tr>
             </tbody>
         </table>
-        <p>For public access: <code>AP_BUILD_API=https://jforbes.us/api/v1</code></p>
 
         <h3>List available options</h3>
         <pre># List all vehicle types
@@ -260,7 +259,7 @@ ap-build git update --remote-url https://github.com/user/ardupilot.git \
 
         <h3>AI Agent Discovery</h3>
         <p>A machine-readable capabilities endpoint is available for AI agents and automation:</p>
-        <pre>curl http://carthagenas.local:8000/api/capabilities | jq .</pre>
+        <pre>curl http://ap-build:8000/api/capabilities | jq .</pre>
         <p>Returns a structured JSON document describing every available operation across all services, including parameters, types, and example requests.</p>
 
         <h3>Endpoint Reference</h3>
@@ -314,7 +313,7 @@ ap-build git update --remote-url https://github.com/user/ardupilot.git \
                 <tr><td><strong>Redis</strong></td><td><code>ardupilot-redis</code></td><td>Message queue and job broker</td></tr>
                 <tr><td><strong>Admin</strong></td><td><code>ardupilot-admin</code></td><td>Remotes/branch management UI and system status dashboard</td></tr>
                 <tr><td><strong>Caddy</strong></td><td><code>ardupilot-caddy</code></td><td>Reverse proxy routing traffic to all services on port 8000</td></tr>
-                <tr><td><strong>Cloudflare Tunnel</strong></td><td><code>ardupilot-cloudflared</code></td><td>Secure public ingress via Cloudflare Zero Trust</td></tr>
+                <tr><td><strong>Tailscale</strong></td><td><code>ardupilot-tailscale</code></td><td>Sidecar that puts the server on the tailnet as <code>ap-build</code></td></tr>
             </tbody>
         </table>
 
@@ -323,8 +322,8 @@ ap-build git update --remote-url https://github.com/user/ardupilot.git \
         <table class="table table-bordered">
             <thead><tr><th>Access Method</th><th>URL</th><th>Authentication</th></tr></thead>
             <tbody>
-                <tr><td><strong>Public</strong></td><td><code>https://jforbes.us</code></td><td>Cloudflare Zero Trust OTP (<code>@s2va.mil</code>, <code>@tyrlaboratories.com</code>)</td></tr>
-                <tr><td><strong>LAN</strong></td><td><code>http://carthagenas.local:8000</code></td><td>None (direct access)</td></tr>
+                <tr><td><strong>Tailscale</strong></td><td><code>http://ap-build:8000</code></td><td>None (tailnet members)</td></tr>
+                <tr><td><strong>LAN</strong></td><td><code>http://192.168.0.45:8000</code></td><td>None (direct access)</td></tr>
             </tbody>
         </table>
     </div>
