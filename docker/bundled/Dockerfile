@@ -1,4 +1,11 @@
-FROM ardupilot/ardupilot-dev-chibios:v0.1.5
+# The bundled server: CustomBuild (firmware builds) + Redis, the admin UI, the
+# SITL autotest service and Caddy in one x86-64 container.
+#
+# The base keeps the ARM cross toolchain CustomBuild needs. It is pinned by
+# digest, every pip package under /usr/local is pinned in requirements.txt, and
+# the image manifest records the rest (docker/local/determinism/README.md,
+# "Image pins").
+FROM ardupilot/ardupilot-dev-chibios:v0.1.5@sha256:456c77a6567649a59146e005bdf035f77cf4daeab9a6430362715d2742008ad7
 
 # Force UTF-8 everywhere so Python subprocesses can print Unicode (em-dashes in
 # ArduPilot test docstrings, etc.) without crashing with 'ascii' encoder errors.
@@ -12,11 +19,12 @@ USER root
 RUN groupadd -g 999 ardupilot && \
     useradd -u 999 -g 999 -m ardupilot --shell /bin/bash
 
-# Install system dependencies (redis, supervisor, process tools, SITL X11 deps,
-# openssh-client so git can fetch ssh:// remotes)
+# System packages: redis, supervisor, gosu, process tools, SITL X11 deps,
+# openssh-client so git can fetch the deploy-key remote, python3-cairo for the
+# base's python3-gi (pip check), then Caddy from its own repository, pinned.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-dev \
-    python3-pip \
+    python3-cairo \
     procps \
     psmisc \
     xterm \
@@ -25,47 +33,26 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     gosu \
     sudo \
     curl \
+    gnupg \
     openssh-client \
     debian-keyring \
     debian-archive-keyring \
     apt-transport-https \
-    && rm -rf /var/lib/apt/lists/*
-
-# Install Caddy
-RUN curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg \
-    && curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | tee /etc/apt/sources.list.d/caddy-stable.list \
+    && curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg \
+    && curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list \
     && apt-get update \
-    && apt-get install -y caddy \
+    && apt-get install -y --no-install-recommends caddy=2.11.9 \
     && rm -rf /var/lib/apt/lists/*
 
-# Install all Python dependencies (union of all services)
-# CustomBuild App: fastapi, uvicorn, pydantic, redis, requests, jsonschema, dill, packaging, jinja2, python-multipart, slowapi
-# CustomBuild Builder: jsonschema, redis, dill
-# Admin: fastapi, uvicorn, httpx, jinja2
-# Autotest: pymavlink, MAVProxy, numpy, pyparsing, psutil, geocoder, dronecan, wsproto, tabulate, fastapi, uvicorn, httpx
-RUN pip3 install --no-cache-dir --break-system-packages \
-    fastapi==0.104.1 \
-    uvicorn==0.40.0 \
-    pydantic==2.5.0 \
-    redis==5.2.1 \
-    requests==2.31.0 \
-    jsonschema==4.20.0 \
-    dill==0.3.8 \
-    packaging==25.0 \
-    jinja2==3.1.2 \
-    python-multipart==0.0.6 \
-    slowapi==0.1.9 \
-    httpx \
-    pymavlink \
-    MAVProxy \
-    numpy \
-    pyparsing \
-    psutil \
-    geocoder \
-    dronecan \
-    wsproto \
-    tabulate \
-    pyyaml
+# Every pip package under /usr/local, pinned: the autotest service's at the
+# replica's versions (docker/local/requirements.txt: pymavlink 2.4.50, MAVProxy
+# 1.8.74, pexpect 4.9.0), CustomBuild's and the admin UI's at their pins.
+COPY docker/bundled/requirements.txt /tmp/requirements.txt
+RUN python3 -m pip install --no-cache-dir --no-deps --disable-pip-version-check -r /tmp/requirements.txt \
+    && python3 -m pip check
+
+COPY docker/local/image-manifest.sh /usr/local/sbin/
+RUN mkdir -p /etc/ardupilot && sh /usr/local/sbin/image-manifest.sh > /etc/ardupilot/image-manifest.txt
 
 # Create application directories
 RUN mkdir -p \
@@ -83,7 +70,6 @@ RUN mkdir -p \
 # Copy config files (paths relative to build context = repo root)
 COPY docker/bundled/config/supervisord.conf /etc/ardupilot/supervisord.conf
 COPY docker/bundled/config/Caddyfile /etc/ardupilot/Caddyfile
-COPY docker/bundled/config/config.yaml /etc/ardupilot/config.yaml
 COPY docker/bundled/config/entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 
