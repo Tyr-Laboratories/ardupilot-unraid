@@ -1,3 +1,8 @@
+{
+    # No admin API: the tailnet and the compose network reach this container
+    admin off
+}
+
 :8000 {
     # Status page
     handle /status {

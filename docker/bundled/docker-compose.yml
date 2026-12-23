@@ -47,23 +47,26 @@ services:
       - ${SECRETS_DIR:-/mnt/user/appdata/ardupilot/secrets}/ssh:/data/ssh:ro
 
   # --- Tailscale: tailnet access as http://ap-build:8000 (sidecar) ---
-  # Shares the ardupilot container's network, in userspace mode. Start it
-  # by name and authenticate once; the state persists in tailscale-state:
-  #   docker-compose up -d tailscale
+  # Its own network namespace on the compose network, in userspace mode. Tailscale
+  # serve forwards the node's port 8000, and nothing else, to ardupilot:8000
+  # (config/tailscale-serve.json), so tailnet peers never reach the server's
+  # loopback services, and recreating ardupilot does not disturb it. Start it
+  # by name and authenticate once; the node's identity persists in
+  # tailscale-state:
+  #   docker-compose up -d --no-deps tailscale
   #   docker logs ardupilot-tailscale      # prints the login URL
   tailscale:
-    image: tailscale/tailscale:latest
+    image: tailscale/tailscale:v1.104.7@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4
     container_name: ardupilot-tailscale
     restart: unless-stopped
-    network_mode: service:ardupilot
     environment:
       TS_HOSTNAME: ap-build
       TS_STATE_DIR: /var/lib/tailscale
       TS_USERSPACE: "true"
+      TS_SERVE_CONFIG: /config/serve.json
     volumes:
       - tailscale-state:/var/lib/tailscale
-    depends_on:
-      - ardupilot
+      - ./config/tailscale-serve.json:/config/serve.json:ro
 
 volumes:
   # Native Docker volumes — stored on Docker vDisk (btrfs), fast metadata ops
