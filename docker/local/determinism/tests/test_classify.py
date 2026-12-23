@@ -45,6 +45,7 @@ ROOT_CAUSED = {
         "NotAchievedException('recorded origin never loaded with GPS configured but hardware absent (#28)')",
     "test.Plane.DeadreckoningNoAirSpeed":
         "NotAchievedException('GLOBAL_POSITION_INT diverged from simstate by 707.154274m (max=300.000000m')",
+    "test.QuadPlane.QAssist": "NotAchievedException('Channel value condition not met')",
 }
 DRIFT = "NotAchievedException('Drift 36.5m in 2s dropout 3 cycles cycle 1')"     # ExtPosIntermittentData's
 BOARD = "det-quiet-9222f279bf"
@@ -84,6 +85,12 @@ ANCHOR_LOGS = {
                                            "AT-0321.0: Drained 27 messages from mav (instantly)\n"
                                            "AT-0321.0: AP: AHRS: EKF3 active\nAT-0322.0: set_parameters: ({})\n"),
     "test.Plane.FenceRetRally": "".join(CIRCLING.format(60 + 0.3 * n, 92.59) for n in range(40)),
+    # the second angle-assist step passes (its Angle assist and Transition lines); the third waits 30 s for servo 5
+    # above 1100 and gets no Angle assist
+    "test.QuadPlane.QAssist": ("AT-0119.6: Waiting for qassist (angle) to kick in\nAT-0120.9: AP: Angle assist r=0 p=-37\n"
+                               "AT-0120.9: AP: Transition started airspeed 28.1\n"
+                               "AT-0141.1: Waiting for qassist (angle) to kick in\n"
+                               + "AT-0141.2: SERVO_OUTPUT_RAW.servo5_raw got=1000 gt want=1100\n" * 3),
 }
 FINAL = "det-quiet-f3b5cb7acd"     # the Step 7 board at the final head
 # Each anchored entry's second evidence log: its RED on the final board, where the harness prints some lines in
@@ -102,6 +109,10 @@ PASSING_RUNS = {
     "test.Plane.DeadreckoningNoAirSpeed": [BOARD, "height-base-d7a5055dbd-1", "stock-quiet-74c45fc973"] + FINAL_LANES,
     "test.Plane.FenceRetRally": ["stock-quiet-74c45fc973", "stock-quiet-74c45fc973-8d06e41e",
                                  "stock-reds-quiet-f3b5cb7acd", "stock-reds-saturated-f3b5cb7acd"],
+    # only the stock lanes pass it: all 5 recorded control runs fail it
+    "test.QuadPlane.QAssist": ["stock-quiet-74c45fc973", "stock-quiet-74c45fc973-8d06e41e",
+                               "stock-reds-quiet-f3b5cb7acd", "stock-reds-saturated-f3b5cb7acd",
+                               "stock-reds-quiet-fed95c2971", "stock-reds-saturated-fed95c2971"],
 }
 # CompassLearnInFlight's lines after the offset write, in the final board's order (det-quiet-f3b5cb7acd :337-342)
 COMPASS_FINAL_ORDER = ("AT-0039.2: COMPASS_OFS_X is now 1100.000000\nAT-0039.2: AP: CompassLearn: Initialised\n"
@@ -345,7 +356,7 @@ class ClassifyTest(unittest.TestCase):
             with self.subTest(test=test, case="anchor"):
                 self.assertEqual(self.classify_one(test=test, det=("FAILURE", root_caused(test, message)),
                                                    ctrl=PASSING).cls, classify.KNOWN[test][0])
-        aux, rally = "test.Plane.FenceEnableDisableAux", "test.Plane.FenceRetRally"
+        aux, rally, qassist = "test.Plane.FenceEnableDisableAux", "test.Plane.FenceRetRally", "test.QuadPlane.QAssist"
         near = [
             ("the fence breached before the landing, then disarmed", aux,
              "AT-0044.3: AP: Polygon fence breached\nAT-0114.4: AP: Mission: 11 Land\nAT-0118.0: AP: Auto disarmed\n"
@@ -355,6 +366,13 @@ class ClassifyTest(unittest.TestCase):
             ("30 samples broken by one inside the window", rally,
              "".join(CIRCLING.format(60 + 0.3 * n, 95.20 if n == 15 else 92.59) for n in range(30))
              + failed(rally, FENCE_RET_RALLY)),
+            # the same wait_servo_channel_value text from another of QAssist's waits: the angle step passed
+            # (its Angle assist line), or it is not an angle step at all
+            ("a later wait after the angle step passed", qassist,
+             ANCHOR_LOGS[qassist].split("AT-0141.1")[0] + "AT-0122.5: Checking qassist stops\n"
+             + failed(qassist, ROOT_CAUSED[qassist])),
+            ("the non-angle wait", qassist,
+             "AT-0092.3: Waiting for qassist to kick in\n" + failed(qassist, ROOT_CAUSED[qassist])),
         ]
         for name, test, red in near:
             with self.subTest(test=test, case=name):

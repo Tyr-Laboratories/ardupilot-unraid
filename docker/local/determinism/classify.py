@@ -230,7 +230,10 @@ KNOWN = {
         "TEST-DEFECT",
         "the angle-assist step passes at stock only via an incidental speed assist that host latency sets "
         "(t28-evidence/t28-inv-D.md #6)",
-        r"NotAchievedException\('Channel value condition not met'\)"),
+        r"NotAchievedException\('Channel value condition not met'\)",
+        # an angle-assist wait with no Angle assist, Transition or later qassist wait between it and the FAILED line
+        r'Waiting for qassist \(angle\) to kick in\n'
+        r'(?:(?![^\n]*(?:Transition started|Angle assist|Waiting for qassist))[^\n]*\n)*[^\n]*FAILED: "QAssist'),
     "test.Plane.DeadreckoningNoAirSpeed": (
         "STOCK-ALSO-FAILS",
         "stock EKF3 wind-as-truth P defect sets bad_airspeed, then a one-step DCM selection; fixed upstream c67963979e "
