@@ -231,8 +231,9 @@ ap-build git branches --remote tyr-laboratories
 ap-build git tags
 ap-build git tags --remote tyr-laboratories
 
-# Add a new git remote
-ap-build git add-remote tyr-laboratories git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git</pre>
+# Add a new git remote (it lasts until the server restarts: the server keeps
+# only origin and tyr-laboratories)
+ap-build git add-remote myfork https://github.com/&lt;user&gt;/ardupilot.git</pre>
 
         <h3>Update (fetch + checkout)</h3>
         <pre># Fetch and checkout a branch

@@ -4,13 +4,13 @@ Self-hosted ArduPilot custom firmware builder and SITL autotest runner on Unraid
 
 ## Architecture
 
-All services run inside a single Docker container (`ardupilot-bundled`) managed by supervisord. A Tailscale sidecar shares its network to put it on the tailnet as `ap-build`.
+All services run inside a single Docker container (`ardupilot-bundled`) managed by supervisord. A Tailscale sidecar on the compose network puts port 8000, and nothing else, on the tailnet as `ap-build`.
 
 ```
                          ┌──────────────────────┐
      Tailnet ───────────▶│  Tailscale sidecar   │
-     (ap-build:8000)     │  (userspace, shares  │
-                         │  the container's net)│
+     (ap-build:8000)     │  (own netns; serve   │
+                         │  forwards 8000 only) │
                          └──────────┬───────────┘
                                     │
      LAN (:8000) ───────────────────┤
@@ -52,7 +52,7 @@ Neither path asks for authentication. `cloudflare/worker/` holds the retired pub
 | **Admin** | 8090 | Remotes management, status dashboard, docs, results viewer |
 | **Autotest** | 8091 | SITL test execution with concurrent instance pool |
 
-The **Tailscale sidecar** (`ardupilot-tailscale`) runs as a separate container in the bundled container's network namespace, in userspace mode, so tailnet clients reach Caddy at `http://ap-build:8000`.
+The **Tailscale sidecar** (`ardupilot-tailscale`) runs as a separate container with its own network namespace on the compose network, in userspace mode. Tailscale serve forwards its port 8000 to `ardupilot:8000` (`docker/bundled/config/tailscale-serve.json`), so tailnet clients reach Caddy at `http://ap-build:8000` and nothing else: Redis, the uvicorns and Caddy's (disabled) admin API listen on the bundled container's loopback, which the sidecar cannot reach. Recreating `ardupilot` does not disturb it.
 
 ### URL Routing (Caddyfile)
 
@@ -125,8 +125,7 @@ Requires `curl` and `jq`.
 |----------|---------|-------------|
 | `AP_BUILD_URL` | `http://ap-build:8000` | Server base URL (Tailscale MagicDNS); on the LAN, `http://192.168.0.45:8000` |
 
-Neither URL requires authentication. (`ap-build login`, `killswitch` and
-`AP_AUTH_PASSWORD` served the retired public URL.)
+Neither URL requires authentication.
 
 ### Build Commands
 
@@ -266,13 +265,15 @@ These commands manage the git repo **inside the server's Docker container**, not
 ap-build git remotes                            # List configured remotes
 ap-build git branches --remote tyr-laboratories         # List remote branches
 ap-build git tags --remote tyr-laboratories             # List tags
-ap-build git add-remote myremote https://github.com/user/ardupilot.git
+ap-build git add-remote myremote https://github.com/user/ardupilot.git   # until the next restart
 ap-build git update --remote tyr-laboratories --ref feature/extpos-kalman-fusion
 ```
 
-The server starts with two remotes, both set up by the container's entrypoint:
-`origin` (upstream ArduPilot, read-only) and `tyr-laboratories` (the fork, over
-SSH with the server's read-only deploy key). Fetch before pinning a commit:
+The server's repositories have exactly two remotes after every container
+start: `origin` (upstream ArduPilot, read-only) and `tyr-laboratories` (the
+fork, over SSH with the server's read-only deploy key). The entrypoint removes
+any other, so a remote added with `add-remote` (or in the admin UI) lasts only
+until the container restarts. Fetch before pinning a commit:
 
 ```bash
 ap-build git update --remote tyr-laboratories --ref feature/extpos-kalman-fusion-4.7
@@ -482,7 +483,12 @@ git clone --recurse-submodules https://github.com/Tyr-Laboratories/ardupilot-unr
 
 # 2. Deploy key and log directory
 mkdir -p /mnt/user/appdata/ardupilot/secrets/ssh /mnt/user/appdata/ardupilot/buildlogs
-# copy id_ed25519, id_ed25519.pub and known_hosts into secrets/ssh, then:
+# copy id_ed25519 and id_ed25519.pub (the read-only deploy key) into secrets/ssh.
+# known_hosts: GitHub's SSH host keys, from its API over HTTPS; check the
+# fingerprints against https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints
+curl -fsS https://api.github.com/meta | python3 -c 'import json,sys; [print("github.com", k) for k in json.load(sys.stdin)["ssh_keys"]]' \
+    > /mnt/user/appdata/ardupilot/secrets/ssh/known_hosts
+ssh-keygen -lf /mnt/user/appdata/ardupilot/secrets/ssh/known_hosts
 chown -R 999:999 /mnt/user/appdata/ardupilot/secrets/ssh
 chmod 0700 /mnt/user/appdata/ardupilot/secrets/ssh
 chmod 0600 /mnt/user/appdata/ardupilot/secrets/ssh/id_ed25519
@@ -500,17 +506,28 @@ docker logs -f ardupilot-bundled      # first start seeds the repositories (seve
 curl http://localhost:8000/autotest/api/status   # repo_exists: true
 
 # 6. Tailscale (once): start the sidecar by name and open the login URL it prints
-docker-compose up -d tailscale
+docker-compose up -d --no-deps tailscale
 docker logs ardupilot-tailscale
 ```
 
 On first start the entrypoint seeds, from GitHub, the golden repo
 (`/data/shared-ardupilot`, shared by the autotest service and CustomBuild's
-builder), CustomBuild's repository and its `remotes.json`, each with the same
-two remotes: `origin` (upstream ArduPilot) and `tyr-laboratories` (the fork,
-over SSH with the deploy key, `core.sshCommand` in `/etc/ardupilot/gitconfig`).
-The golden repo is checked out at the fork's default branch with its
-submodules. Pushes to GitHub go to a dead path; the server only fetches.
+builder), CustomBuild's repository and its `remotes.json`. It first checks that
+the fork can be listed with the deploy key, and refuses to start (saying why)
+if not; a start cut short resumes where it stopped instead of downloading
+again. The golden repo is checked out at the fork's default branch with its
+submodules. On every start it leaves both repositories with exactly two
+remotes, and `remotes.json` with exactly those two entries: `origin` (upstream
+ArduPilot) and `tyr-laboratories` (the fork, over SSH with the deploy key).
+Pushes to GitHub go to a dead path; the server only fetches.
+
+The deploy key is readable by the `apgit` user alone: the entrypoint copies it
+from the read-only `/data/ssh` mount to a tmpfs (`/run/ap-git-key`, mode 0700)
+and masks `/data/ssh` with an empty tmpfs. git fetches with it only through
+`/usr/local/sbin/ap-git-ssh`, which `core.sshCommand` runs through sudo as
+`apgit` and which refuses anything but a fetch from a Tyr-Laboratories
+repository. So the services, and the tests and builds they run as the service
+user, can fetch with the key but never read it.
 RT-150: the two submodules the fork's `.gitmodules` still points at the
 jack7169 account (mavlink, DroneCAN/DSDL) resolve to `Tyr-Laboratories/mavlink`
 and `Tyr-Laboratories/DSDL`, and every other jack7169 URL goes to a dead path.
@@ -601,11 +618,12 @@ docker exec ardupilot-bundled df -h /data
 # Manual cleanup of worktrees
 docker exec ardupilot-bundled rm -rf /data/autotest-workdir/worktrees/*
 
-# Prune Docker build cache
-docker builder prune -f
-docker image prune -f
+# Remove a superseded ap-build image, by its ID only: the host runs other
+# projects, so never prune host-wide
+docker images ap-build-bundled
+docker rmi <image-id>
 ```
 
 ### Legacy Multi-Container Deployment
 
-The original 7-container docker-compose stack is still available at `docker/docker-compose.yml` for reference. See git history for setup instructions.
+The original 7-container docker-compose stack is still at `docker/docker-compose.yml`, for reference only: it predates the hardened autotest service (whose root-owned git config its autotest image lacks) and the image pins, and it no longer defines a tunnel. See git history for setup instructions.

@@ -9,7 +9,7 @@ Self-hosted ArduPilot custom firmware builder and SITL autotest runner. All serv
 **`ap-build` is a CLI that sends HTTP requests to the remote server.** It is NOT a local tool. Every command hits `$AP_BUILD_URL` (default: `http://ap-build:8000`, the Tailscale MagicDNS name; on the LAN, `http://192.168.0.45:8000`). The server has its own ArduPilot git repo inside the Docker container with its own remotes — completely separate from any local git state.
 
 - `ap-build git remotes` queries the **server's** git repo, not local
-- `ap-build git add-remote` adds a remote to the **server's** git repo
+- `ap-build git add-remote` adds a remote to the **server's** git repo, until the container restarts (see below)
 - `ap-build test submit` sends a POST to the **server's** autotest API
 - The local repo checkout, branches, and remotes are irrelevant to the server
 
@@ -68,13 +68,18 @@ boundary.
 
 ## Git Remote Management (Server)
 
-The server's repositories have exactly two remotes, set up by the container's
-entrypoint (`docker/bundled/config/entrypoint.sh`) and re-asserted on every start:
+The server's repositories have exactly two remotes after every container start:
+the entrypoint (`docker/bundled/config/entrypoint.sh`) sets their URLs and
+removes any other remote, from the golden repo, CustomBuild's repository and
+`remotes.json` alike. A remote added through the API or the admin UI therefore
+lasts only until the next restart.
 
 - `origin`: upstream ArduPilot, read-only (pushes go to a dead path)
 - `tyr-laboratories`: `git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git`, over SSH with the server's read-only deploy key
 
-The same two are CustomBuild's (its repository and `remotes.json`). Fetch before
+The deploy key is readable only by the image's `apgit` user (the entrypoint
+copies it to a tmpfs and masks `/data/ssh`); git fetches with it through
+`ap-git-ssh`, so tests and builds can fetch but never read the key. Fetch before
 pinning a commit; the API field is `remote_name` (a `remote` field is ignored):
 
 ```bash
@@ -114,7 +119,7 @@ Standard post-restore checklist:
 
 | Method | URL |
 |--------|-----|
-| Tailscale | `http://ap-build:8000` (MagicDNS, through the `ardupilot-tailscale` sidecar once it is authenticated) |
+| Tailscale | `http://ap-build:8000` (MagicDNS, through the `ardupilot-tailscale` sidecar once it is authenticated; Tailscale serve forwards port 8000 only) |
 | LAN | `http://192.168.0.45:8000` |
 
 There is no public URL. SSH: `ssh root@192.168.0.45` (LAN).
@@ -154,7 +159,9 @@ curl http://ap-build:8000/autotest/api/batches/<batch_id>
 ## Build and Deploy
 
 Compose project `ap-build`; always name the service (a bare `up -d` would also
-start the Tailscale sidecar):
+start the Tailscale sidecar). Never run host-wide cleanup on the server (`docker
+image/system/volume/builder prune`, wildcard removals): it hosts other projects;
+remove only this project's objects, by exact name or ID.
 
 ```bash
 ssh root@192.168.0.45

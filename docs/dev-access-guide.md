@@ -89,7 +89,7 @@ ap-build batch summary <batch_id>
 
 ### Git Remotes
 
-The server has its own ArduPilot git repo with two remotes: `origin` (upstream ArduPilot, read-only) and `tyr-laboratories` (the Tyr Laboratories fork). To test branches from another fork, add it as a remote first:
+The server has its own ArduPilot git repo with two remotes: `origin` (upstream ArduPilot, read-only) and `tyr-laboratories` (the Tyr Laboratories fork). To test branches from another public fork, add it as a remote first. Such a remote lasts only until the server restarts (every start leaves only those two), so add it again if it is gone:
 
 ```bash
 # Check what remotes exist
