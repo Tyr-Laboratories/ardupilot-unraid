@@ -164,7 +164,7 @@ CAPABILITIES = {
                     "example_request": {
                         "vehicle_id": "plane",
                         "board_id": "CubeOrangePlus",
-                        "version_id": "ardupilot-refs-heads-master-e2f0bfbd",
+                        "version_id": "origin-refs-heads-master-e2f0bfbd",
                         "selected_features": ["HAL_ADSB_ENABLED"],
                     },
                 },

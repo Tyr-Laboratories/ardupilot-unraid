@@ -116,7 +116,7 @@ ENVIRONMENT:
 
 EXAMPLES:
   ap-build list versions plane
-  ap-build submit plane ardupilot-refs-heads-master-e2f0bfbd CubeOrangePlus
+  ap-build submit plane origin-refs-heads-master-e2f0bfbd CubeOrangePlus
   ap-build test submit Plane test.PlaneTests1b --remote tyr-laboratories --ref feature/extpos-kalman-fusion
   ap-build test submit Plane test.PlaneTests1b.TestA test.PlaneTests1b.TestB --ref master
   ap-build test submit Plane test.PlaneTests1b --ref Plane-4.5.2 --waf-configure "--debug"
