@@ -124,6 +124,30 @@ class GateTest(unittest.TestCase):
             with self.subTest(name), self.assertRaises(KeyError):
                 gate.gate_decision(0, good, good, [], *args, pinned)
 
+    def test_decision_needs_exactly_the_sample(self):
+        # M5: each profile's rows are exactly the sample's tests: one that is missing, or one that is not in the
+        # sample, fails the gate by name, in either profile, even though every row there is as pinned
+        pinned = {A: "SUCCESS", B: "FAILURE"}
+        exits, loads = {"saturated": 0, "hostile": 0}, {"saturated": [], "hostile": []}
+        both = rows(A="SUCCESS", B="FAILURE")
+        extra = rows(A="SUCCESS", B="FAILURE", C="SUCCESS", D="FAILURE")
+
+        def decide(sat, hostile):
+            return gate.gate_decision(0, sat, hostile, [], exits, loads, pinned)
+
+        self.assertEqual(decide(both, both), (True, []))
+        self.assertEqual(decide(rows(B="FAILURE"), both), (False, ["test missing from the saturated run: test.Plane.A"]))
+        self.assertEqual(decide(both, rows(A="SUCCESS")), (False, ["test missing from the hostile run: test.Plane.B"]))
+        self.assertEqual(decide(extra, both), (False, ["test not in the sample in the saturated run: test.Plane.C",
+                                                       "test not in the sample in the saturated run: test.Plane.D"]))
+        self.assertEqual(decide(both, rows(A="SUCCESS", B="FAILURE", Z="ERROR")),
+                         (False, ["ERROR in hostile: test.Plane.Z",
+                                  "test not in the sample in the hostile run: test.Plane.Z"]))
+        self.assertEqual(decide({}, {}), (False, ["test missing from the saturated run: test.Plane.A",
+                                                  "test missing from the saturated run: test.Plane.B",
+                                                  "test missing from the hostile run: test.Plane.A",
+                                                  "test missing from the hostile run: test.Plane.B"]))
+
     def test_decision_pins_verdicts(self):
         # I2: the sample pins each test's verdict, and a run whose verdict differs fails the gate even when both
         # profiles agree (compare says SAME): the paths the sample covers did not run as pinned. A pinned FAILURE
@@ -206,6 +230,7 @@ class GateMainTest(unittest.TestCase):
         self.load_problems, self.raises, self.plant_cannot_fire = {}, {}, False
         self.verdicts = {}      # test -> state, where a fake run differs from PINNED, in both profiles
         self.images, self.no_bins, self.empty = {}, False, False    # a fake run's image per profile; no BINs; no rows
+        self.dropped, self.extra = {}, {}       # profile -> sample tests its fake run leaves out, tests it adds
         self.out, self.desk = tempfile.mkdtemp(dir=self.tmp), os.path.join(self.tmp, "desk")
 
     def wait_ready(self, api, timeout=120):
@@ -231,8 +256,9 @@ class GateMainTest(unittest.TestCase):
         rc = self.run_rc.get(profile, 0)
         if rc < 2:
             bins = {} if self.no_bins else {"00000001.BIN": self.hostile_bin if profile == "hostile" else b"x"}
+            ran = [t for t in tests if t not in self.dropped.get(profile, ())] + self.extra.get(profile, [])
             make_run(out, {t: (self.verdicts.get(t, PINNED.get(t, "SUCCESS")), bins, ID + "\n")
-                           for t in ([] if self.empty else tests)}, image_id=self.images.get(profile, IMG))
+                           for t in ([] if self.empty else ran)}, image_id=self.images.get(profile, IMG))
             meta = json.loads(read(os.path.join(out, "run.json")))
             meta["finished_utc"] = "2026-12-16T00:00:00Z"
             if self.load_problems.get(profile, []) is not OMIT:
@@ -287,6 +313,31 @@ class GateMainTest(unittest.TestCase):
         with mock.patch.object(compare, "compare_runs", side_effect=ValueError("boom")):
             rc, out, _ = self.gate()
         self.assertEqual((rc, out.splitlines()[-1]), (1, "GATE: FAIL: cannot compare: boom"))
+
+    def test_rows_are_the_sample(self):
+        # M5: whatever the profiles' runs hold, the gate checks that each holds exactly the sample's tests, and names
+        # the one that is missing or extra: two identical runs without a test compare 22/22 SAME, and would pass
+        # without it
+        gone = "test.Plane.MAVFTP"
+        self.dropped = {"saturated": {gone}, "hostile": {gone}}
+        rc, out, _ = self.gate()
+        self.assertEqual((rc, out.splitlines()[-1]),
+                         (1, f"GATE: FAIL: test missing from the saturated run: {gone}; "
+                             f"test missing from the hostile run: {gone}"))
+        self.assertTrue(read(os.path.join(self.out, "compare.txt")).endswith("SUMMARY tests=22 same=22 different=0\n"))
+        self.reset()
+        self.extra = {"saturated": ["test.Plane.Extra"], "hostile": ["test.Plane.Extra"]}
+        rc, out, _ = self.gate()
+        self.assertEqual((rc, out.splitlines()[-1]),
+                         (1, "GATE: FAIL: test not in the sample in the saturated run: test.Plane.Extra; "
+                             "test not in the sample in the hostile run: test.Plane.Extra"))
+        self.assertTrue(read(os.path.join(self.out, "compare.txt")).endswith("SUMMARY tests=24 same=24 different=0\n"))
+        # one profile only: compare reports it too, and the gate still names the test
+        self.reset()
+        self.dropped = {"hostile": {gone}}
+        rc, out, _ = self.gate()
+        self.assertEqual((rc, out.splitlines()[-1]),
+                         (1, f"GATE: FAIL: verdicts or BINs differ; test missing from the hostile run: {gone}"))
 
     def test_cannot_compare_reasons(self):
         # M3: each way compare.py exits 2 reports its own reason on the FAIL line, from compare's rows or its error,

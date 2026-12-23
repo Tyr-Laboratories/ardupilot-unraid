@@ -32,8 +32,8 @@ full name, a TAB and the verdict the gate pins for it, SUCCESS or FAILURE
 gate fails on any difference compare.py reports (any compare error is
 "cannot compare"), a run that exited 1 or recorded a load problem (its load
 was not as its profile says), any ERROR or LOST row in either run, any sample
-test whose verdict in either run is not its pinned one, and any plant that
-ran on the hostile replica, pymavlink's or the user site's (a missing plant or
+test whose verdict in either run is not its pinned one, any test a run lacks
+or holds beyond the sample, and any plant that ran on the hostile replica, pymavlink's or the user site's (a missing plant or
 load record counts too).
 
 Verdicts are pinned because two profiles can agree on a failure: a harness or
@@ -104,9 +104,10 @@ def gate_decision(compare_exit: int, sat: dict[str, proof.Row], hostile: dict[st
     (_compare's); a run that exited 1 and each load
     problem a run recorded (A2 Important 1: its load was not as its profile
     says), both required for each profile (G1); every row that is not a
-    verdict of SUCCESS or FAILURE in either run; every sample test whose
-    verdict in either run is not the one pinned for it in pinned; and every
-    plant violation.'''
+    verdict of SUCCESS or FAILURE in either run; each test of pinned that a
+    run lacks and each test of a run that pinned lacks (M5: a run holds
+    exactly the sample); every sample test whose verdict in either run is not
+    the one pinned for it in pinned; and every plant violation.'''
     reasons = []
     if compare_exit == 1:
         reasons.append("verdicts or BINs differ")
@@ -117,6 +118,9 @@ def gate_decision(compare_exit: int, sat: dict[str, proof.Row], hostile: dict[st
     for profile, rows in (("saturated", sat), ("hostile", hostile)):
         reasons += [f"{row.state} in {profile}: {test}" for test, row in sorted(rows.items())
                     if row.state not in VERDICTS]
+    for profile, rows in (("saturated", sat), ("hostile", hostile)):
+        reasons += [f"test missing from the {profile} run: {test}" for test in sorted(set(pinned) - set(rows))]
+        reasons += [f"test not in the sample in the {profile} run: {test}" for test in sorted(set(rows) - set(pinned))]
     for test, want in sorted(pinned.items()):     # an ERROR or LOST row is reported above, not also as a broken pin
         reasons += [f"pinned verdict broken in {profile}: {test} expected {want}, got {rows[test].state}"
                     for profile, rows in (("saturated", sat), ("hostile", hostile))
