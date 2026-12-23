@@ -347,14 +347,15 @@ class ClassifyTest(unittest.TestCase):
 
     def test_known_table(self):
         # every entry has a pass-list class (never one D2 or D3 fails on), a why that gives its root cause and source
-        # in at most 160 characters, and a pattern no looser than its signature; the entries ANCHOR_LOGS names carry
-        # an anchor (K1), and only they do
+        # in at most 160 characters, citing reports in the archive (t28-evidence/, K2), and a pattern no looser than
+        # its signature; the entries ANCHOR_LOGS names carry an anchor (K1), and only they do
         for test, (cls, why, pattern, *anchor) in classify.KNOWN.items():
             with self.subTest(test):
                 self.assertTrue(proof.FULL_TEST.fullmatch(test))
                 self.assertIn(cls, ("FORK-BEHAVIOR", "FORK-DEFECT", "TEST-DEFECT", "STOCK-ALSO-FAILS"))
                 self.assertLessEqual(len(why), 160)
-                self.assertRegex(why, r"\(.*(t28-[\w-]+\.md|RT-\d+).*\)$")
+                self.assertRegex(why, r"\(.*(t28-evidence/t28-[\w-]+\.md|RT-\d+).*\)$")
+                self.assertNotRegex(why, r"(?<!t28-evidence/)t28-[\w-]+\.md")
                 self.assertIsNotNone(literal(pattern), "a pattern holds only its signature's text")
                 self.assertEqual(len(anchor), 1 if test in ANCHOR_LOGS else 0)
 
