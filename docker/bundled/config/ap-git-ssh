@@ -19,6 +19,9 @@ case "$2" in
         exit 2
         ;;
 esac
+# A connection that stalls fails within about a minute instead of blocking its
+# fetch (and a starting entrypoint) for good
 exec /usr/bin/ssh -F /dev/null -i /run/ap-git-key/id_ed25519 -o IdentitiesOnly=yes \
     -o UserKnownHostsFile=/run/ap-git-key/known_hosts -o GlobalKnownHostsFile=/dev/null \
-    -o StrictHostKeyChecking=yes -o BatchMode=yes -- git@github.com "$2"
+    -o StrictHostKeyChecking=yes -o BatchMode=yes \
+    -o ConnectTimeout=30 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -- git@github.com "$2"
