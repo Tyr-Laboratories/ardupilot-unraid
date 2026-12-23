@@ -79,6 +79,15 @@ RUN mkdir -p \
 RUN printf 'ardupilot ALL=(root) NOPASSWD: /bin/mount, /bin/umount, /usr/bin/mount, /usr/bin/umount\n' \
         > /etc/sudoers.d/ardupilot-overlay && chmod 0440 /etc/sudoers.d/ardupilot-overlay
 
+# The deploy key belongs to apgit alone (the entrypoint copies it to
+# /run/ap-git-key and masks /data/ssh). The service user, and every test and
+# build it starts, fetches with it only through ap-git-ssh, as apgit.
+COPY docker/bundled/config/ap-git-ssh /usr/local/sbin/ap-git-ssh
+RUN useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin apgit && \
+    chmod 0755 /usr/local/sbin/ap-git-ssh && \
+    printf 'ardupilot ALL=(apgit) NOPASSWD: /usr/local/sbin/ap-git-ssh\n' > /etc/sudoers.d/ardupilot-git-ssh && \
+    chmod 0440 /etc/sudoers.d/ardupilot-git-ssh
+
 # git, for root and the service user alike: /etc/ardupilot/gitconfig, which
 # only root writes (gitconfig-check.sh; docker/local/README.md). The base's
 # /etc/gitconfig goes, so the clean environment (_clean_env in
@@ -88,8 +97,9 @@ RUN printf 'ardupilot ALL=(root) NOPASSWD: /bin/mount, /bin/umount, /usr/bin/mou
 #   DroneCAN/DSDL) resolve to the Tyr Laboratories forks, which hold the
 #   pinned commits; every other jack7169 URL goes to a dead path.
 # - Pushes to GitHub go to a dead path: the server only ever fetches.
-# - The tyr-laboratories remote is fetched over SSH with the deploy key
-#   bind-mounted read-only at /data/ssh (docker-compose.yml).
+# - The tyr-laboratories remote is fetched over SSH with the deploy key, by
+#   ap-git-ssh as apgit (ssh.variant simple: git passes it the host and the
+#   command alone).
 RUN rm -f /etc/gitconfig && \
     git config --file /etc/ardupilot/gitconfig --add safe.directory '*' && \
     git config --file /etc/ardupilot/gitconfig --add url.https://github.com/Tyr-Laboratories/mavlink.git.insteadOf https://github.com/jack7169/mavlink && \
@@ -103,8 +113,8 @@ RUN rm -f /etc/gitconfig && \
     git config --file /etc/ardupilot/gitconfig --add url.file:///nonexistent/blocked-by-RT-150/.insteadOf git://github.com/jack7169/ && \
     git config --file /etc/ardupilot/gitconfig --add url.file:///nonexistent/push-disabled/.pushInsteadOf https://github.com/ && \
     git config --file /etc/ardupilot/gitconfig --add url.file:///nonexistent/push-disabled/.pushInsteadOf git@github.com: && \
-    git config --file /etc/ardupilot/gitconfig core.sshCommand \
-        'ssh -i /data/ssh/id_ed25519 -o IdentitiesOnly=yes -o UserKnownHostsFile=/data/ssh/known_hosts -o StrictHostKeyChecking=yes -o BatchMode=yes' && \
+    git config --file /etc/ardupilot/gitconfig core.sshCommand '/usr/bin/sudo -n -u apgit /usr/local/sbin/ap-git-ssh' && \
+    git config --file /etc/ardupilot/gitconfig ssh.variant simple && \
     chmod 0644 /etc/ardupilot/gitconfig && \
     printf '[include]\n\tpath = /etc/ardupilot/gitconfig\n' > /root/.gitconfig && \
     gosu ardupilot git config --global include.path /etc/ardupilot/gitconfig

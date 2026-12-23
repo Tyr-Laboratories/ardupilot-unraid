@@ -1,8 +1,16 @@
 #!/bin/sh
-# Bundled server entrypoint, run as root before supervisord. On first start it
-# seeds, from GitHub, the repositories the services would otherwise each clone
-# for themselves, with the same two remotes; if a start is cut short, the next
-# one resumes where it stopped instead of starting over:
+# Bundled server entrypoint, run as root before supervisord.
+#
+# The deploy key: copied from the read-only bind mount /data/ssh to a tmpfs
+# only apgit can read (/run/ap-git-key), then /data/ssh is masked for every
+# process in the container. git fetches with it only through ap-git-ssh, run
+# as apgit (core.sshCommand), so neither the services nor the tests and
+# builds they start can read it.
+#
+# The repositories: on first start it seeds, from GitHub, the ones the
+# services would otherwise each clone for themselves, with the same two
+# remotes; if a start is cut short, the next one resumes where it stopped
+# instead of starting over:
 #   - 'origin'           = upstream ArduPilot (pushes go nowhere:
 #                          /etc/ardupilot/gitconfig)
 #   - 'tyr-laboratories' = the Tyr Laboratories fork, over SSH with the key
@@ -23,6 +31,7 @@ sh /usr/local/sbin/gitconfig-check.sh /etc/ardupilot/gitconfig
 
 G=/data/shared-ardupilot
 C=/data/custombuild-base/ardupilot
+KEY=/run/ap-git-key
 UPSTREAM=https://github.com/ArduPilot/ardupilot.git
 FORK=git@github.com:Tyr-Laboratories/ardupilot-starnav-extpos.git
 
@@ -35,6 +44,19 @@ done
 # Ensure ccache dir is writable by ardupilot user
 mkdir -p /home/ardupilot/.cache/ccache
 chown -R ardupilot:ardupilot /home/ardupilot/.cache
+
+# The deploy key, apgit's alone; /data/ssh is then an empty read-only tmpfs
+if [ -r /data/ssh/id_ed25519 ] && [ -r /data/ssh/known_hosts ]; then
+    mkdir -p "$KEY"
+    mountpoint -q "$KEY" || mount -t tmpfs -o "nosuid,nodev,noexec,size=64k,mode=0700,uid=$(id -u apgit),gid=$(id -g apgit)" \
+        ap-git-key "$KEY"
+    install -o apgit -g apgit -m 0600 /data/ssh/id_ed25519 "$KEY/id_ed25519"
+    install -o apgit -g apgit -m 0600 /data/ssh/known_hosts "$KEY/known_hosts"
+    mount -t tmpfs -o ro,nosuid,nodev,noexec,size=4k,mode=0555 ap-ssh-masked /data/ssh
+else
+    echo "[entrypoint] no deploy key: /data/ssh must hold id_ed25519 and known_hosts (SECRETS_DIR in" \
+        "docker-compose.yml); fetching tyr-laboratories will fail" >&2
+fi
 
 # Every git the entrypoint runs does so as the service user, never as root, and
 # reads the image's git config with RT-150's URL rewrites as its system config
@@ -74,7 +96,7 @@ store_rewritten_submodule_urls() {
 
 # Before any download: the fork must be listable with the deploy key
 preflight() {
-    if ! gosu ardupilot test -s /data/ssh/known_hosts || ! gosu ardupilot test -r /data/ssh/id_ed25519; then
+    if ! [ -s "$KEY/known_hosts" ] || ! [ -s "$KEY/id_ed25519" ]; then
         echo "[entrypoint] refusing to seed $G: no deploy key or known_hosts in /data/ssh (SECRETS_DIR in" \
             "docker-compose.yml; README.md, Deployment)" >&2
         exit 1

@@ -42,7 +42,8 @@ services:
       # Deploy key for the tyr-laboratories remote (read-only on GitHub).
       # Bind-mounted from the array so it survives container recreation; /data
       # is an anonymous volume, so a key written there is lost the moment the
-      # container is replaced.
+      # container is replaced. The entrypoint copies it to a tmpfs only its
+      # apgit user can read and masks this mount inside the container.
       - ${SECRETS_DIR:-/mnt/user/appdata/ardupilot/secrets}/ssh:/data/ssh:ro
 
   # --- Tailscale: tailnet access as http://ap-build:8000 (sidecar) ---

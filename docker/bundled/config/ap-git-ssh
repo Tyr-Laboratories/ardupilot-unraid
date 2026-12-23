@@ -1,0 +1,24 @@
+#!/bin/sh
+# ap-git-ssh HOST COMMAND: git's ssh command (core.sshCommand, ssh.variant
+# simple in /etc/ardupilot/gitconfig), run through sudo as the apgit user, the
+# only user that can read the deploy key. The entrypoint copies the key from
+# /data/ssh to /run/ap-git-key (apgit's alone, 0700) and masks /data/ssh, so no
+# process of the service user, and no test or build it starts, can read the
+# key; they can only have this script fetch with it. It refuses every ssh
+# option, and anything but a fetch (git-upload-pack) from a Tyr-Laboratories
+# repository on github.com.
+set -eu
+if [ "$#" -ne 2 ] || [ "$1" != git@github.com ]; then
+    echo "ap-git-ssh: only 'git@github.com COMMAND', got: $*" >&2
+    exit 2
+fi
+case "$2" in
+    "git-upload-pack 'Tyr-Laboratories/"*"'") ;;
+    *)
+        echo "ap-git-ssh: only fetches from Tyr-Laboratories repositories, got: $2" >&2
+        exit 2
+        ;;
+esac
+exec /usr/bin/ssh -F /dev/null -i /run/ap-git-key/id_ed25519 -o IdentitiesOnly=yes \
+    -o UserKnownHostsFile=/run/ap-git-key/known_hosts -o GlobalKnownHostsFile=/dev/null \
+    -o StrictHostKeyChecking=yes -o BatchMode=yes -- git@github.com "$2"
